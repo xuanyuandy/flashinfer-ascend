@@ -1,0 +1,133 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
+/*!
+ * \file quant_flash_mla_tiling_data.h
+ * \brief QuantFlashMla tiling data 定义（arch35）
+ */
+
+#ifndef QUANT_FLASH_MLA_TILING_DATA_H_
+#define QUANT_FLASH_MLA_TILING_DATA_H_
+
+namespace optiling {
+
+// metadata内存布局: header(16个uint32) + FA区(sectionNum*36*16) + FD区(sectionNum*72*16)
+// 与 quant_flash_mla_metadata 算子写入布局一致
+constexpr uint32_t QFMLA_FA_METADATA_SIZE = 16;
+constexpr uint32_t QFMLA_FD_METADATA_SIZE = 16;
+constexpr uint32_t QFMLA_METADATA_HEADER_SIZE = 16; // uint32个数
+
+// Head Metadata Index Definitions
+constexpr uint32_t QFMLA_HEAD_SECTION_NUM_INDEX = 0;
+constexpr uint32_t QFMLA_HEAD_IS_FD_INDEX = 1;
+constexpr uint32_t QFMLA_HEAD_M_BASE_SIZE_INDEX = 2;
+constexpr uint32_t QFMLA_HEAD_S2_BASE_SIZE_INDEX = 3;
+constexpr uint32_t QFMLA_HEAD_AIC_NUM_INDEX = 4;
+constexpr uint32_t QFMLA_HEAD_AIV_NUM_INDEX = 5;
+constexpr uint32_t QFMLA_HEAD_NEED_INIT_OUTPUT_INDEX = 15;
+
+// FA Metadata Index Definitions（多section: sectionIdx*36*16 + aicIdx*16 + idx）
+constexpr uint32_t QFMLA_FA_BN_START_INDEX = 0;
+constexpr uint32_t QFMLA_FA_M_START_INDEX = 1;
+constexpr uint32_t QFMLA_FA_S2_START_INDEX = 2;
+constexpr uint32_t QFMLA_FA_BN_END_INDEX = 3;
+constexpr uint32_t QFMLA_FA_M_END_INDEX = 4;
+constexpr uint32_t QFMLA_FA_S2_END_INDEX = 5;
+constexpr uint32_t QFMLA_FA_FIRST_FD_DATA_WORKSPACE_IDX_INDEX = 6;
+
+// FD Metadata Index Definitions（多section: sectionIdx*72*16 + aivIdx*16 + idx）
+constexpr uint32_t QFMLA_FD_BN_IDX_INDEX = 0;
+constexpr uint32_t QFMLA_FD_M_IDX_INDEX = 1;
+constexpr uint32_t QFMLA_FD_WORKSPACE_IDX_INDEX = 2;
+constexpr uint32_t QFMLA_FD_WORKSPACE_NUM_INDEX = 3;
+constexpr uint32_t QFMLA_FD_M_START_INDEX = 4;
+constexpr uint32_t QFMLA_FD_M_NUM_INDEX = 5;
+
+// MLA 输出layout
+enum QfmlaOutLayout : uint32_t {
+    QFMLA_LAYOUT_BSND = 0,
+    QFMLA_LAYOUT_BNSD = 1,
+    QFMLA_LAYOUT_TND = 2,
+    QFMLA_LAYOUT_NTD = 3,
+};
+
+// KV cache 非连续stride: 0表示未提供, kernel侧按shape推连续stride
+struct QuantFlashMlaStridesParams {
+    uint64_t bnStride = 0; // PA块间(batch维)步长
+    uint64_t n2Stride = 0; // head间步长
+};
+
+struct QuantFlashMlaBaseParams {
+    uint32_t bSize = 0;
+    uint32_t t1Size = 0; // Q_T, layout_q为TND时有效
+    uint32_t t2Size = 0; // KV total
+    uint32_t n1Size = 0; // Q_N
+    uint32_t n2Size = 0; // KV_N, MLA固定为1
+    uint32_t gSize = 0;
+    uint32_t s1Size = 0;         // max Q seq len
+    uint32_t s2Size = 0;         // max KV seq len
+    uint32_t dSize = 0;          // head_dim_qk = 576
+    uint32_t dSizeV = 0;         // head_dim_v = 512
+    uint32_t cuSeqLensQSize = 0; // cu_seqlens_q 元素个数, 0表示未传入
+    uint32_t seqUsedQSize = 0;   // seqused_q 元素个数, 0表示未传入
+    float scaleValue = 1.0f;
+    uint8_t isSoftMaxLseEnable = 0;
+    uint8_t isMetadataEnable = 0;
+    uint8_t l2CacheOffFlag = 0;
+    uint32_t coreNum = 0;
+    uint32_t outputLayout = QFMLA_LAYOUT_BSND;
+    QuantFlashMlaStridesParams keyStrides; // k_cache非连续stride, V=K_nope复用
+};
+
+struct QuantFlashMlaAttenMaskParams {
+    uint8_t maskMode = 0; // 0: NO_MASK 3: CAUSAL
+    uint32_t attenMaskS1Size = 0;
+    uint32_t attenMaskS2Size = 0;
+};
+
+struct QuantFlashMlaPageAttentionParams {
+    uint8_t paLayoutType = 0; // 0: PA_BBND 1: PA_BNBD 2: PA_NZ
+    uint32_t blockSize = 0;
+    uint32_t maxBlockNumPerBatch = 0;
+};
+
+struct QuantFlashMlaWorkspaceParams {
+    uint32_t accumOutSize = 0;
+    uint32_t logSumExpSize = 0;
+};
+
+struct QuantFlashMlaEmptyTensorParams {
+    uint32_t singleCoreSize = 0;
+    uint8_t needInit = 0;
+    uint64_t totalOutputSize = 0;
+    uint64_t totalSoftMaxLseOutputSize = 0;
+};
+
+// A16C4 COMBINE_C4 行布局参数（quant_mode=2 专用; 追加于结构尾部, 不影响既有字段偏移）
+// 行布局(UINT8字节载体): [ckv FP4打包 256B | krope BF16 128B | E8M0 scale 16B] = 400B/token
+struct QuantFlashMlaCombineC4Params {
+    uint32_t dTile = 0;         // 行字节宽度, 0表示非COMBINE布局(mode=1)
+    uint32_t kropeOffset = 0;   // krope 段行内字节偏移(256)
+    uint32_t scaleOffset = 0;   // E8M0 scale 段行内字节偏移(384)
+    uint32_t quantGroupSize = 0; // 沿head_dim量化分组(32)
+};
+
+class QuantFlashMlaTilingData {
+public:
+    QuantFlashMlaBaseParams baseParams;
+    QuantFlashMlaAttenMaskParams attenMaskParams;
+    QuantFlashMlaPageAttentionParams pageAttentionParams;
+    QuantFlashMlaWorkspaceParams workspaceParams;
+    QuantFlashMlaEmptyTensorParams emptyTensorParams;
+    QuantFlashMlaCombineC4Params combineC4Params;
+};
+
+} // namespace optiling
+#endif // QUANT_FLASH_MLA_TILING_DATA_H_
