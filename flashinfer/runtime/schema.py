@@ -1364,6 +1364,8 @@ class KernelDescriptor:
     graph_param_updates: Tuple[str, ...] = ()
     graph_replay: Optional[GraphReplaySpec] = None
     admission: Optional[Callable] = field(default=None, compare=False, repr=False)
+    # Functional calls pass None for the output operands when this is enabled.
+    allocates_outputs: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "backend", Backend(self.backend))
