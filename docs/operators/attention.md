@@ -11,6 +11,7 @@
 | batch paged decode | BatchDecode wrapper 的 plan/run | CANN 路径，计划与 workspace 由 wrapper 持有；名字带 CUDAGraph 不扩大图能力 |
 | 独立 dense CATLASS | `single_prefill_with_kv_cache_catlass` | Ascend910B/Ascend910C/Ascend950、本仓 AOT，允许声明范围内的缺包 JIT |
 | MLA sparse | `sparse_flash_attention` | Ascend910B/Ascend910C 共用 arch22、本仓 AOT-only；没有同 op 的 CANN/Triton 生产实现 |
+| MLA 量化 CSA | `mixed_quant_sparse_flash_mla` | Ascend910B/Ascend910C 共用 arch22、本仓 AOT + reference；FP8+E8M0 648B Planar KV（`quant_mode=2`, `D_qk=576`, `D_v=512`） |
 | C4A4 分页 GQA | `quant_flash_attn_metadata`、`quant_flash_attn` | 面向 Ascend950 的 AICPU 调度与 Ascend C AOT 实现 |
 | 分组 QKV 重排 | `permute_qkv(q, k, v, split_size)` | Ascend910B/Ascend910C，arch22 向量核 AOT |
 
@@ -68,6 +69,15 @@ attention_out, softmax_max, softmax_sum = flashinfer.sparse_flash_attention(
 索引、长度与页表的值约束由公共 validate_values 校验；native ABI 的正尺寸约束保持不变，关闭辅助输出时由 runner 提供内部占位缓冲。当前图声明为 NOT_CAPTURABLE，不从 eager 或编译成功推导图支持。
 
 A2/A3 使用相同公共接口与 runner，910B 包含各自的冻结原生产物；A3 真机数值未验证。
+
+## arch22 MixedQuantSparseFlashMla
+
+公共入口为 `flashinfer.mixed_quant_sparse_flash_mla` 与 `flashinfer.attention.mixed_quant_sparse_flash_mla`，面向 Ascend910B / Ascend910C（arch22）实现单次调用融合 ORI 滑窗（SWA 128）+ CMP 稀疏 TopK（2048）的量化 MLA CSA（`quant_mode=2`）。
+
+- **Query (`q`)**：BF16，`N1=64`，`D_q=576`（512 nope + 64 rope），支持 `TND [Tq,64,576]`（需 `cu_seqlens_q`）与 `BSND [B,Sq,64,576]`。
+- **KV (`ori_kv / cmp_kv`)**：仅 `PA_BBND [num_blocks,128,1,648]`，`uint8` 或 `float8_e4m3fn` 双视图字节等价；块内 Planar 排布为前 `128×640B`（`512×FP8_E4M3FN + 64×BF16`）+ 后 `128×8B`（`8×FP8_E8M0, groupSize=64, pad=0`）。
+- **页表与稀疏**：`ori_block_table / cmp_block_table` 为 INT32 `[B, 1..8192]`（支持 `S2` 至 1M）；`cmp_sparse_indices` 为 INT32 `[Tq,1,2048]` 或 `[B,Sq,1,2048]`；`ori_mask_mode=4 (127, 0)`、`cmp_ratio=1`、`topk_value_mode=1`、`cmp_mask_mode` 取 `0`（Decode）或 `3`（Prefill 因果）。
+- **输出与可选参数**：返回 `(attn_out, softmax_lse)`，其中 `attn_out` 为 BF16 `D_v=512`（仅 nope 参与 `P@V`），`softmax_lse` 默认 `(0,)`（启用 `return_softmax_lse=True` 时 TND 为 `[1,Tq,64]`、BSND 为 `[B,1,Sq,64]`）；支持可选 `sinks (FP32[64])`、`seqused_q` 与 `metadata (INT32[2048]`，省略时由 kernel 内置连续分核均衡调度)。
 
 ## arch35 C4A4 QuantFlashAttention
 
