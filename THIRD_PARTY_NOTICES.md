@@ -13,6 +13,7 @@ distributions.
 | `csrc/kernels/gemm/grouped_matmul_swiglu_quant/` | vllm-ascend, `csrc/gmm/grouped_matmul_swiglu_quant/` | `535ae0bb911cb378819f52fcf2e7c8b67fde3f51` |
 | `csrc/kernels/gemm/grouped_matmul_k_dim/` | cann/ops-transformer, `experimental/gmm/gmm_k_dim/` (merge request !12993) | merge commit `2719e3859` |
 | `csrc/kernels/attention/sparse_flash_attention/` | vllm-ascend, `csrc/attention/sparse_flash_attention/` (arch22) | `535ae0bb911cb378819f52fcf2e7c8b67fde3f51` |
+| `flashinfer/catlass_dsl/attention/_sparse_grad_common/`, `sfag_a5dt/`, `smlag_a5dt/` | flash-attention-lab, `dsl/flash_lab_dsl/operators/` | `0215d3c8eb42f69b033728cd2148b43ac6013896` |
 | `csrc/kernels/attention/dsa_sparse_prolog/` | ops-transformer, `experimental/attention/dsa_sparse_prolog/` | `ffe97f6b7b08e4a8e7d8d2abee6f39cbe3a0c490` |
 | `csrc/kernels/attention/permute_qkv/` | ops-transformer, `experimental/attention/permute_qkv/` | `ffe97f6b7b08e4a8e7d8d2abee6f39cbe3a0c490` |
 | `csrc/kernels/attention/unpermute_qkv/` | ops-transformer, `experimental/attention/unpermute_qkv/` | `ffe97f6b7b08e4a8e7d8d2abee6f39cbe3a0c490` |
