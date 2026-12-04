@@ -176,6 +176,37 @@ Ascend950 上可以在同一张 ACLGraph 中先调用 `quant_flash_attn_metadata
 
 调用方负责维持图所引用张量的生命周期、地址、形状、数据类型和布局，并固定 batch 大小与捕获时的标量参数（含 `quant_schema`）。QFA 使用预分配的 `out`。 [ACLGraph 调用条件](../npu_graph_extensions.md)
 
+## arch22 INT8 分页 QuantFlashAttention
+
+`flashinfer.quant_flash_attn_int8_metadata` 生成连续 INT32 `[2, 4096]` V6 调度表，`flashinfer.quant_flash_attn_int8` 使用该调度表读取已写入的 INT8 KV cache。Q 和 BF16 输出为 TND，K/V 支持 `PA_NZ`、`PA_BNBD` 和 `PA_BBND`。本接口要求张量连续，并使用物理 ND Tensor 承载指定逻辑布局。
+
+| 参数 | 形状或语义 |
+| --- | --- |
+| `q_descale` | FP32 `[Hq, T]`，按 token/head |
+| `k_descale` | FP32 `[pages, Hkv, page_size]`，按页内 token/head |
+| `v_descale` | FP32 `[Hkv]`，按 head |
+| `p_scale` | FP32 `[1]`，softmax 概率的 INT8 量化系数 |
+| `block_table` | INT32 `[B, Pmax]`，索引 K/V 与 K descale 的同一物理页池 |
+| `cu_seqlens_q` / `seqused_kv` | INT32 `[B+1]` Q 前缀和 / `[B]` 有效 KV 长度 |
+| `return_softmax_lse` | 开启时返回 FP32 `[Hq, T]`，关闭时第二个输出为空 |
+
+```python
+options = dict(layout_kv="PA_NZ", mask_mode=3, max_seqlen_q=max_q, max_seqlen_kv=max_kv)
+metadata = flashinfer.quant_flash_attn_int8_metadata(
+    num_heads_q, num_heads_kv, head_dim, cu_seqlens_q, seqused_kv, **options,
+)
+out, lse = flashinfer.quant_flash_attn_int8(
+    q, k, v, q_descale, k_descale, v_descale,
+    block_table=block_table, p_scale=p_scale, cu_seqlens_q=cu_seqlens_q,
+    seqused_kv=seqused_kv, metadata=metadata, softmax_scale=head_dim**-0.5,
+    return_softmax_lse=True, **options,
+)
+```
+
+两个调用使用相同的长度、布局和 mask 参数。调用方保证有效页 ID、序列长度与页表容量匹配，并提供有限的反量化系数及转换为 FP16 后仍有限且为正的 `p_scale`。给定 `max_seqlen_q >= 32` 且页长不超过 512 时，满足资源约束的输入走 SplitFuse。此接口的 ACLGraph 能力尚未验证。
+
+TorchNPU 某些版本会把四维或五维 cache 标记为 NCHW 或 NCDHW。可在创建 cache 时用 `torch_npu.npu_format_cast(tensor, 2)` 转为物理 ND，并复用转换后的 cache。
+
 ## 支持与缺口
 
 普通 CANN Attention 的登记范围主要是 Ascend950，个别兼容入口另有 Ascend910B/Ascend910C 声明；按 [逐项矩阵](../backends/overview.md) 核对，不按设备目录名外推。

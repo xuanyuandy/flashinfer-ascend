@@ -127,9 +127,22 @@ extern thread_local int g_hashOffset;
   _(at::ScalarType::Int6, ACL_DT_UNDEFINED)         \
   _(at::ScalarType::Int7, ACL_DT_UNDEFINED)         \
   _(at::ScalarType::Float8_e8m0fnu, ACL_FLOAT8_E8M0) \
-  _(at::ScalarType::Float4_e2m1fn_x2, ACL_FLOAT4_E2M1) \
   _(at::ScalarType::Undefined, ACL_DT_UNDEFINED)    \
   _(at::ScalarType::NumOptions, ACL_DT_UNDEFINED)
+
+// Some A2/A3 Torch builds omit the packed FP4 enum. Keep it as an optional
+// mapping and do not conflate another scalar type with native FP4 storage.
+template <typename Scalar, typename = void>
+struct PackedFloat4Scalar {
+    static constexpr bool available = false;
+    static constexpr Scalar value = Scalar::Undefined;
+};
+
+template <typename Scalar>
+struct PackedFloat4Scalar<Scalar, std::void_t<decltype(Scalar::Float4_e2m1fn_x2)>> {
+    static constexpr bool available = true;
+    static constexpr Scalar value = Scalar::Float4_e2m1fn_x2;
+};
 
 // Index by the named ATen enum. New LibTorch scalar types must never default to ACL_FLOAT.
 constexpr auto kATenScalarTypeToAclDataTypeTable = [] {
@@ -138,6 +151,10 @@ constexpr auto kATenScalarTypeToAclDataTypeTable = [] {
 #define DEFINE_ENUM(type, acl) table[static_cast<size_t>(type)] = acl;
     AT_ALL_SCALAR_TYPE_AND_ACL_DATATYPE_PAIR(DEFINE_ENUM)
 #undef DEFINE_ENUM
+    using Float4 = PackedFloat4Scalar<at::ScalarType>;
+    if constexpr (Float4::available) {
+        table[static_cast<size_t>(Float4::value)] = ACL_FLOAT4_E2M1;
+    }
     return table;
 }();
 
