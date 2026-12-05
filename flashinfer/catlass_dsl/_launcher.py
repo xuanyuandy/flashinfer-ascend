@@ -4,6 +4,7 @@ from functools import lru_cache
 import hashlib
 import importlib.util
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -64,14 +65,16 @@ class _LauncherBuild:
 
         compiler = shutil.which("c++")
         if compiler is None:
-            raise RuntimeError("Building the CATLASS DSL launcher requires a C++17 compiler")
+            raise RuntimeError("Building the CATLASS DSL launcher requires a C++ compiler")
         source = build_directory / "launcher.cpp"
         source.write_bytes(self.source)
         npu = Path(torch_npu.__file__).resolve().parent
         includes = [*include_paths(), npu / "include", self.cann / "include", sysconfig.get_path("include")]
         libraries = [*library_paths(), npu / "lib", self.cann / "lib64"]
+        cxx_version = re.search(r"C\+\+ Version:\s*(\d+)", torch.__config__.show())
+        standard = "c++20" if cxx_version and int(cxx_version[1]) >= 202002 else "c++17"
         command = [
-            compiler, "-std=c++17", "-O2", "-g0", "-fPIC", "-fvisibility=hidden", "-shared",
+            compiler, f"-std={standard}", "-O2", "-g0", "-fPIC", "-fvisibility=hidden", "-shared",
             f"-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}",
             str(source), "-o", str(build_directory / spec.output_path),
             *(f"-I{path}" for path in includes), *(f"-L{path}" for path in libraries),
