@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
  * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
  * CANN Open Software License Agreement Version 2.0 (the "License").
  * Please refer to the License for details. You may not use this file except in compliance with the License.
@@ -12,13 +12,71 @@
 #define QUANT_FLASH_ATTN_HOST_TILING_A8C8_H_
 
 #include "../../op_kernel/arch22/quant_flash_attn_tiling_data_int8.h"
-#include "split_core.h"
-#include <limits>
-#include <cmath>
-#include <tuple>
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
+#include <vector>
 
 namespace optiling {
+
+constexpr uint32_t FD_TOLERANCE_RATIO = 2U;
+
+struct BaseInfo {
+    uint32_t bSize{0U};
+    uint32_t n2Size{0U};
+    uint32_t gSize{0U};
+    uint32_t s1Size{0U};
+    uint32_t s2Size{0U};
+    std::vector<int64_t> actualSeqS1Size{};
+    std::vector<int64_t> actualSeqS2Size{};
+};
+
+struct FlashDecodeResult {
+    // 1、归约任务的索引信息
+    std::vector<uint32_t> bN2IdxOfFdHead{}; // 每个归约任务的BN2索引，脚标为归约任务的序号，最大为核数-1
+    std::vector<uint32_t> gS1IdxOfFdHead{}; // 每个归约任务的GS1索引，脚标为归约任务的序号
+    std::vector<uint32_t> s2SplitNumOfFdHead{}; // 每个归约任务的S2核间切分份数，脚标为归约任务的序号
+    // 2、FD负载均衡阶段，归约任务的分核（vec）信息
+    std::vector<uint32_t> gS1SplitNumOfFdHead{}; // 每个归约任务m轴切分份数，脚标为归约任务的序号
+    std::vector<uint32_t> gS1LastPartSizeOfFdHead{}; // 每个归约任务m轴切分的最后一份的大小，脚标为归约任务的序号
+    std::vector<uint32_t>
+        gS1IdxEndOfFdHead{}; // FD负载均衡阶段，每个vector的一级索引，脚标为vector ID，值为归约任务的ID
+    std::vector<uint32_t>
+        gS1IdxEndOfFdHeadSplit{}; // FD负载均衡阶段，每个vector的二级索引，脚标为vector ID，值为归约任务的m轴切分ID
+    // 3、每个core处理的第1个归约任务的数据应存放的workspace位置
+    std::vector<uint32_t> s2SplitStartIdxOfCore{};
+
+    FlashDecodeResult(uint32_t coreNum, uint32_t vecCubeRatio)
+        : bN2IdxOfFdHead(coreNum),
+          gS1IdxOfFdHead(coreNum),
+          s2SplitNumOfFdHead(coreNum),
+          gS1SplitNumOfFdHead(coreNum),
+          gS1LastPartSizeOfFdHead(coreNum),
+          gS1IdxEndOfFdHead(coreNum * vecCubeRatio),
+          gS1IdxEndOfFdHeadSplit(coreNum * vecCubeRatio),
+          s2SplitStartIdxOfCore(coreNum)
+    {}
+};
+
+// 分核功能模块输出：FA阶段的核间分核信息
+struct SplitResult {
+    uint32_t usedCoreNum{0U};        // 使用的核数量
+    uint32_t vecCubeRatio{0U};       // vec 与 cube 核数比例
+    std::vector<uint32_t> bN2End{};  // 每个核处理数据的BN2结束点
+    std::vector<uint32_t> gS1End{};  // 每个核处理数据的GS1结束点
+    std::vector<uint32_t> s2End{};   // 每个核处理数据的S2结束点
+    uint32_t numOfFdHead{0U};        // 归约任务数量
+    uint32_t usedVecNumOfFd{0U};     // 归约过程使用的vector数量
+    FlashDecodeResult fdRes{0U, 0U}; // FD信息
+
+    SplitResult(uint32_t coreNum, uint32_t ratio)
+        : vecCubeRatio(ratio),
+          bN2End(coreNum),
+          gS1End(coreNum),
+          s2End(coreNum),
+          fdRes(coreNum, ratio) {};
+};
 
 namespace quant_flash_attn {
 namespace a8c8_plan {

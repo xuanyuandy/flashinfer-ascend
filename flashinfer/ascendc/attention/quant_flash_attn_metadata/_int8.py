@@ -41,7 +41,6 @@ IMPLEMENTATIONS = AscendCImplementation.for_targets(
         shared_headers=(
             "csrc/kernels/attention/common/op_kernel/aicpu_common.h",
             f"{MAIN}/op_host/arch22/quant_flash_attn_tiling_a8c8.h",
-            f"{MAIN}/op_host/arch22/split_core.h",
             f"{MAIN}/op_kernel/arch22/quant_flash_attn_metadata_paged.h",
             f"{MAIN}/op_kernel/arch22/quant_flash_attn_tiling_data_int8.h",
         ),

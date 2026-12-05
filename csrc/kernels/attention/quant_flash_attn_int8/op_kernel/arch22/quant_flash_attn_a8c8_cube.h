@@ -72,7 +72,6 @@ struct QfaInt8Policy {
         bool qfaJointPFreePending_[2] = {false, false};
         uint32_t qfaJointGroupSeq_ = 0U;
         uint32_t qfaJointPrefetchedPanel_ = ~0U;
-        uint32_t qfaJointKPending_ = ~0U;
         uint32_t qfaJointHalfTag_[2] = {~0U, ~0U};
         event_t qfaJointInv_;
         event_t qfaJointKReady_;
@@ -96,16 +95,11 @@ struct QfaInt8Policy {
         uint32_t qfaKScaleDenseKvHeads_ = 0U;
         SoftMaxTiling qfaSfTilingCache_{};
         uint32_t qfaSfTilingKey0_ = ~0U;
-        uint32_t qfaSfTilingKey1_ = ~0U;
-        uint32_t qfaSfTilingKey2_ = ~0U;
         static constexpr bool qfaJointRoute_ = true;
-        static constexpr bool qfaVec1DoubleBuffer_ = true;
     };
 };
 struct QfaHostPlanPolicy : QfaInt8Policy {
-    static constexpr bool ENABLED = true;
     static constexpr bool HIGH_PRECISION = true;
-    static constexpr bool HOST_PLAN = true;
     struct VecState : QfaInt8Policy::VecState {
         uint32_t hpRows = 8U;
         uint32_t hpVec2Rows = 8U;
@@ -113,7 +107,6 @@ struct QfaHostPlanPolicy : QfaInt8Policy {
         uint32_t hpStateRows = 32U;
         LocalTensor<int32_t> hpScoreOwner;
         LocalTensor<int32_t> hpPvOwner;
-        bool hpPvActive = false;
         TBuf<TPosition::VECCALC> hpPvBuf;
         event_t hpKReady[2];
         event_t hpKFree[2];
@@ -176,10 +169,6 @@ class QfaInt8Cube : private QfaHostPlanPolicy::CubeState {
     using MM_OUT_T = int32_t;
     using MM1_GM_T = int32_t;
     using MM2_GM_T = int32_t;
-    static constexpr bool QFA_INT8 = true;
-    static constexpr bool TENSOR_LIST = false;
-    static constexpr FIA_LAYOUT LAYOUT_T = FIA_LAYOUT::TND;
-    static constexpr GmFormat Q_FORMAT = GetQueryGmFormat<LAYOUT_T>();
     static constexpr GmFormat KV_FORMAT = GetKVFormat<FIAT::kvLayout, true>();
     struct CFG {
         static constexpr bool ENABLE_UNIFLAG = false;
@@ -207,16 +196,6 @@ class QfaInt8Cube : private QfaHostPlanPolicy::CubeState {
             return (s + alignment - 1) & (~(alignment - 1));
         } else {
             return uint64_t(s + alignment - 1) & (~uint64_t(alignment - 1));
-        }
-    }
-
-    template <typename T1>
-    static __aicore__ inline constexpr size_t BlockAlign(size_t s)
-    {
-        if constexpr (IsSameType<T1, int4b_t>::value) {
-            return AlignToPowerOfTwo(s, 64);
-        } else {
-            return AlignToPowerOfTwo(s, ONE_BLK_SIZE / sizeof(T1));
         }
     }
 
@@ -266,7 +245,7 @@ class QfaInt8Cube : private QfaHostPlanPolicy::CubeState {
     static constexpr uint32_t L0A_PP_SIZE = 128 * 128; // 32KB
     static constexpr uint32_t L0B_PP_SIZE = 128 * 256;
     static constexpr uint32_t L0C_PP_SIZE = 128 * 128; // 64KB
-    static_assert(!QFA_INT8 || (L0A_PP_SIZE >= 128U * 128U && L0B_PP_SIZE >= 128U * 256U),
+    static_assert(L0A_PP_SIZE >= 128U * 128U && L0B_PP_SIZE >= 128U * 256U,
                   "QFA K128 must fit each existing L0A/L0B slot");
 
     static constexpr uint32_t L0AB_BUFCNT = 2;
@@ -304,27 +283,17 @@ class QfaInt8Cube : private QfaHostPlanPolicy::CubeState {
     static constexpr uint32_t L0C_EVENT0 = EVENT_ID3;
     static constexpr uint32_t L0C_EVENT1 = EVENT_ID4;
 
-    // =================================params=================================
-    FaGmTensor<Q_T, Q_FORMAT> queryGmTensor;
-    FaGmTensor<Q_T, Q_FORMAT> queryRopeGmTensor;
-    CopyQueryGmToL1<Q_T, Q_FORMAT> copyQueryGmToL1;
 
+    // =================================params=================================
     FaGmTensor<KV_T, KV_FORMAT> keyGmTensor;
-    FaGmTensor<KV_T, KV_FORMAT> keyRopeGmTensor;
     FaGmTensor<KV_T, KV_FORMAT> valueGmTensor;
     CopyKvGmToL1<KV_T, KV_FORMAT> copyKvGmToL1;
 
     ConstInfo constInfo{};
 
-    // key和value的TensorList原始地址
-    __gm__ uint8_t* keyPtr = nullptr;
-    __gm__ uint8_t* valuePtr = nullptr;
-
     // mm1
     GlobalTensor<Q_T> queryGm;
     GlobalTensor<KV_T> keyGm;
-    GlobalTensor<Q_T> qRopeGm;
-    GlobalTensor<KV_T> kRopeGm;
     Array<GlobalTensor<MM1_GM_T>, CFG::PRELOAD_NUM> mm1ResGm;
 
     // mm2
@@ -332,10 +301,6 @@ class QfaInt8Cube : private QfaHostPlanPolicy::CubeState {
     GlobalTensor<KV_T> valueGm;
     Array<GlobalTensor<MM2_GM_T>, CFG::PRELOAD_NUM> mm2ResGm;
 
-    __gm__ uint8_t* actualSequenceLengthsQ = nullptr;
-    GlobalTensor<uint64_t> actualSeqLengthsGmQ;
-    GlobalTensor<uint64_t> actualSeqLengthsGm;
-    __gm__ uint8_t* actualSeqLengths = nullptr;
 
     // page attention
     GlobalTensor<int32_t> blockTableGm;
@@ -359,7 +324,6 @@ public:
         qL1Snapshot.signature = ~0ULL;
     }
     static constexpr bool PAIRED_HEAD_SERVICE = HEAD_PAIR;
-    static constexpr bool HOST_PLAN = true;
     static constexpr bool OPTIMIZED_SERVICE = false;
     __aicore__ inline QfaHostPlanPolicy::CubeState& QfaState()
     {
@@ -387,14 +351,10 @@ public:
         __gm__ uint8_t* keyRopeAntiquantScale, __gm__ uint8_t* attentionOut, __gm__ uint8_t* softmaxLse)
     {
         QfaState().cuSeqLengthsQ = reinterpret_cast<__gm__ int32_t*>(actualSeqLengthsQ);
-        this->actualSequenceLengthsQ = actualSeqLengthsQ;
         blockTableGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(blockTable));
         const uint32_t qkTensorD =
             constInfo.ropeSplitMode ? constInfo.headDim : constInfo.headDim + constInfo.headDimRope;
         queryGm.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(query));
-        queryGmTensor.gmTensor = queryGm;
-        keyPtr = key;
-        valuePtr = value;
         keyGm.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(key));
         valueGm.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(value));
         if (constInfo.l2CacheOffFlag) {
@@ -649,11 +609,11 @@ public:
         }
         GmKvCoord gmCoord{.bIdx = constInfo.batchContinuous ? info.bIdx : 0,
                           .n2Idx = info.n2Idx,
-                          .s2Idx = (QFA_INT8 ? info.s2BatchOffset : info.s2Idx * constInfo.s2BaseSize) + subNStart,
+                          .s2Idx = info.s2BatchOffset + subNStart,
                           .dIdx = 0,
                           .s2DealSize = subNSize,
                           .dDealSize = nopeDealSize};
-        if constexpr (QFA_INT8 && KV_FORMAT == GmFormat::PA_NZ) {
+        if constexpr (KV_FORMAT == GmFormat::PA_NZ) {
             gmCoord.dDealSize = AlignToPowerOfTwo(gmCoord.dDealSize, GetC0Num<KV_T>());
         }
         copyKvGmToL1(dstTensor, keyGmTensor, gmCoord);
@@ -714,11 +674,11 @@ public:
         }
         GmKvCoord gmCoord{.bIdx = constInfo.batchContinuous ? info.bIdx : 0,
                           .n2Idx = info.n2Idx,
-                          .s2Idx = (QFA_INT8 ? info.s2BatchOffset : info.s2Idx * constInfo.s2BaseSize) + subKStart,
+                          .s2Idx = info.s2BatchOffset + subKStart,
                           .dIdx = 0,
                           .s2DealSize = subKSize,
                           .dDealSize = (uint32_t)constInfo.headDim};
-        if constexpr (QFA_INT8 && KV_FORMAT == GmFormat::PA_NZ) {
+        if constexpr (KV_FORMAT == GmFormat::PA_NZ) {
             gmCoord.dDealSize = AlignToPowerOfTwo(gmCoord.dDealSize, GetC0Num<KV_T>());
         }
         copyKvGmToL1(dstTensor, valueGmTensor, gmCoord);
@@ -776,7 +736,7 @@ public:
             mm1LoadDataBTransposeToL0Params.repeatTimes = AttentionCommon::CeilDiv(subNSize, (uint32_t)BLOCK_CUBE);
             uint32_t kLoops = subKSize / GetC0Num<KV_T>();
             for (uint32_t i = 0; i < kLoops; i++) {
-                LoadData(dstTensor[subNSize * i * (QFA_INT8 ? GetC0Num<KV_T>() : BLOCK_CUBE)],
+                LoadData(dstTensor[subNSize * i * GetC0Num<KV_T>()],
                          srcTensor[nL1Size * i * GetC0Num<KV_T>()], mm1LoadDataBTransposeToL0Params);
             }
         }
@@ -833,19 +793,11 @@ public:
             });
             fixParams.dstStride = dstStride * BLOCK_CUBE * sizeof(DstT) / ONE_BLK_SIZE;
             auto dstTensor = mmResGm[dstStride * subNStart][BLOCK_CUBE * subMStart];
-            if constexpr (QFA_INT8) {
-                Fixpipe<DstT, MM_OUT_T, CFG_NZ>(dstTensor, cL0Tensor, fixParams);
-            } else {
-                Fixpipe<MM_OUT_T, T, CFG_NZ>(dstTensor, cL0Tensor, fixParams);
-            }
+            Fixpipe<DstT, MM_OUT_T, CFG_NZ>(dstTensor, cL0Tensor, fixParams);
         } else {
             fixParams.dstStride = dstStride;
             auto dstTensor = mmResGm[dstStride * subMStart + subNStart];
-            if constexpr (QFA_INT8) {
-                Fixpipe<DstT, MM_OUT_T, CFG_ROW_MAJOR>(dstTensor, cL0Tensor, fixParams);
-            } else {
-                Fixpipe<MM_OUT_T, T, CFG_ROW_MAJOR>(dstTensor, cL0Tensor, fixParams);
-            }
+            Fixpipe<DstT, MM_OUT_T, CFG_ROW_MAJOR>(dstTensor, cL0Tensor, fixParams);
         }
     }
 
@@ -877,8 +829,8 @@ public:
         const uint32_t N_SPLIT_SIZE = D128_PANEL_LAYOUT || HEAD_PAIR ? 512U : ((k.sizeAct <= 128) ? 256U : 128U);
 
         constexpr uint32_t M_BASE = 128;
-        const uint32_t K_BASE = QfaUseK128() ? 128U : (QFA_INT8 ? 32U : 128U);
-        const uint32_t N_BASE = (!D128_GQA && QFA_INT8 && m.sizeAct <= 64U) ? 256U : 128U;
+        const uint32_t K_BASE = QfaUseK128() ? 128U : 32U;
+        const uint32_t N_BASE = (!D128_GQA && m.sizeAct <= 64U) ? 256U : 128U;
 
         ResetLoad3DConfig<M_SPLIT_SIZE>();
 
@@ -1002,14 +954,8 @@ public:
                         const uint32_t dstStride =
                             (OutFormat == CubeFormat::NZ) ? m.sizeAct : info.actualSingleProcessSInnerSizeAlign;
                         const uint32_t dstNSize = (OutFormat == CubeFormat::NZ) ? nL0.AlignedSize() : nL0.sizeAct;
-                        if constexpr (QFA_INT8) {
-                            FixpipeCToGM<OutFormat>(mmResGm, this->cL0BufId, dstStride, mL1.start + mL0.start,
-                                                    mL0.sizeAct, nL1.start + nL0.start, dstNSize);
-
-                        } else {
-                            FixpipeCToGM<OutFormat>(mmResGm, this->cL0BufId, dstStride, mL1.start + mL0.start,
-                                                    mL0.sizeAct, nL1.start + nL0.start, dstNSize);
-                        }
+                        FixpipeCToGM<OutFormat>(mmResGm, this->cL0BufId, dstStride, mL1.start + mL0.start,
+                                                mL0.sizeAct, nL1.start + nL0.start, dstNSize);
                         SetFlag<HardEvent::FIX_M>(L0C_EVENT0 + this->cL0BufId);
                         this->cL0BufId = (this->cL0BufId + 1) % L0C_BUFCNT;
                     }
@@ -1113,7 +1059,7 @@ public:
             }
         }
         constexpr uint32_t M_SPLIT_SIZE = 128;
-        const uint32_t K_BASE = QfaUseK128() ? 128U : (QFA_INT8 ? 32U : 128U);
+        const uint32_t K_BASE = QfaUseK128() ? 128U : 32U;
 
         auto mmResGm =
             this->mm2ResGm[info.loop % CFG::PRELOAD_NUM][HEAD_PAIR ? pairHead_ * constInfo.bmm2ResUbSize / 2U : 0U];
@@ -1160,9 +1106,7 @@ public:
                 }
                 WaitFlag<HardEvent::MTE1_MTE2>(pEvent);
                 CopyPToL1<AFormat>(pSlot, info,
-                                   (AFormat == CubeFormat::NZ) ? m.AlignedSize() :
-                                   QFA_INT8                    ? constInfo.s2BaseSize :
-                                                                 info.actualSingleProcessSInnerSizeAlign,
+                                   (AFormat == CubeFormat::NZ) ? m.AlignedSize() : constInfo.s2BaseSize,
                                    mL1.start, mL1.sizeAct, kL1.start, kL1.sizeAct);
 
                 SetFlag<HardEvent::MTE2_MTE1>(pEvent);
@@ -1327,11 +1271,9 @@ public:
         WaitFlag<HardEvent::MTE3_V>(QfaState().qfaJointOutDone_);
         outputQue1.FreeTensor(out);
     }
-    static constexpr bool HOST_PLAN = true;
     static constexpr bool PAIRED_HEAD_SERVICE = HEAD_PAIR;
     static constexpr bool OPTIMIZED_SERVICE = OPTIMIZED_VECTOR_SERVICE;
     static constexpr bool HIGH_PRECISION = true;
-    static constexpr bool QFA_INT8 = true;
     using T = float;
     using COMPUTE_T = float;
     using KV_T = int8_t;
@@ -1348,20 +1290,18 @@ public:
     }
     __aicore__ inline void InitQfaParams(const typename QfaPolicy::Params& p)
     {
-        if constexpr (QFA_INT8) {
-            QfaState().keyHeadStride = p.keyHeadStride;
-            QfaState().valueHeadStride = p.valueHeadStride;
-            QfaState().qfaKDescaleStrideBlock = p.qfaKDescaleStrideBlock;
-            QfaState().qfaKDescaleStrideHead = p.qfaKDescaleStrideHead;
-            QfaState().qfaKDescaleStrideSlot = p.qfaKDescaleStrideSlot;
-            QfaState().qfaQDescaleStrideToken = p.qfaQDescaleStrideToken;
-            QfaState().qfaVDescaleStrideHead = p.qfaVDescaleStrideHead;
-            if constexpr (HIGH_PRECISION) {
-                QfaState().hpRows = ROW_BATCH != 0U ? ROW_BATCH : p.hpRows;
-                QfaState().hpVec2Rows = p.hpVec2Rows;
-                QfaState().hpScratchBytes = p.hpScratchBytes;
-                QfaState().hpStateRows = p.hpStateRows;
-            }
+        QfaState().keyHeadStride = p.keyHeadStride;
+        QfaState().valueHeadStride = p.valueHeadStride;
+        QfaState().qfaKDescaleStrideBlock = p.qfaKDescaleStrideBlock;
+        QfaState().qfaKDescaleStrideHead = p.qfaKDescaleStrideHead;
+        QfaState().qfaKDescaleStrideSlot = p.qfaKDescaleStrideSlot;
+        QfaState().qfaQDescaleStrideToken = p.qfaQDescaleStrideToken;
+        QfaState().qfaVDescaleStrideHead = p.qfaVDescaleStrideHead;
+        if constexpr (HIGH_PRECISION) {
+            QfaState().hpRows = ROW_BATCH != 0U ? ROW_BATCH : p.hpRows;
+            QfaState().hpVec2Rows = p.hpVec2Rows;
+            QfaState().hpScratchBytes = p.hpScratchBytes;
+            QfaState().hpStateRows = p.hpStateRows;
         }
     }
     GlobalTensor<float> lseOut;
@@ -1520,32 +1460,21 @@ public:
     }
     __aicore__ inline void BindQfaPlanFd(uint32_t prefix, uint32_t row, uint32_t rows)
     {
-        if constexpr (QfaPolicy::HOST_PLAN) {
-            QfaState().planFdPrefix = prefix;
-            QfaState().planFdRow = row;
-            QfaState().planFdRows = rows;
-        }
+        QfaState().planFdPrefix = prefix;
+        QfaState().planFdRow = row;
+        QfaState().planFdRows = rows;
     }
-    __aicore__ inline uint64_t QfaFdPrefix(uint32_t task, uint32_t splits)
+    __aicore__ inline uint64_t QfaFdPrefix()
     {
-        if constexpr (QfaPolicy::HOST_PLAN)
-            return QfaState().planFdPrefix;
-        else
-            return static_cast<uint64_t>(task) * splits;
+        return QfaState().planFdPrefix;
     }
-    __aicore__ inline uint32_t QfaFdRows(uint32_t tokens)
+    __aicore__ inline uint32_t QfaFdRows()
     {
-        if constexpr (QfaPolicy::HOST_PLAN)
-            return QfaState().planFdRows;
-        else
-            return tokens * static_cast<uint32_t>(constInfo.gSize);
+        return QfaState().planFdRows;
     }
     __aicore__ inline uint32_t QfaFdGlobalRow(uint32_t row)
     {
-        if constexpr (QfaPolicy::HOST_PLAN)
-            return row + QfaState().planFdRow;
-        else
-            return row;
+        return row + QfaState().planFdRow;
     }
 
     __aicore__ inline void Init(__gm__ uint8_t* query, __gm__ uint8_t* key, __gm__ uint8_t* value,
@@ -1590,114 +1519,109 @@ public:
     __aicore__ inline void QfaPrepareRows(uint32_t batch, uint32_t head, uint32_t rowStart, uint32_t rows,
                                           uint32_t kvLength, uint64_t qScaleBase)
     {
-        if constexpr (QfaPolicy::HOST_PLAN) {
-            if (!QfaState().qfaPScaleLoaded_) {
-                QfaState().qfaPScaleCache_ = QfaState().qfaPScaleGm.GetValue(0U);
-                QfaState().qfaPScaleLoaded_ = true;
-            }
-            QfaState().qfaVScaleCache_ = QfaState().qfaVDescaleGm.GetValue(head * QfaState().qfaVDescaleStrideHead);
-            const uint32_t pages = (kvLength + constInfo.kvCacheBlockSize - 1U) / constInfo.kvCacheBlockSize;
-            if (QfaState().planCachedBatch != batch) {
-                const auto btWar = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_MTE2));
-                SetFlag<HardEvent::S_MTE2>(btWar);
-                WaitFlag<HardEvent::S_MTE2>(btWar);
-                QfaState().planCachedBatch = batch;
-                QfaState().qfaTaskBtCount_ = pages <= QFA_BT_CACHE_ELEMS ? pages : 0U;
-                if (QfaState().qfaTaskBtCount_ != 0U) {
-                    DataCopyExtParams cp(1U, pages * sizeof(int32_t), 0U, 0U, 0U);
-                    DataCopyPadExtParams<int32_t> pad(false, 0U, 0U, 0);
-                    DataCopyPad(QfaState().qfaPreloadBuf.template Get<int32_t>(),
-                                QfaState().qfaBlockTableGm[batch * constInfo.maxBlockNumPerBatch], cp, pad);
-                }
-            }
-            const uint32_t gs = constInfo.gSize;
-            const uint32_t firstQ = rowStart / gs;
-            const uint32_t tokens = (rowStart + rows - 1U) / gs - firstQ + 1U;
-            QfaState().qfaTaskQdStride_ = (tokens + 7U) & ~7U;
-            auto qd = QfaState().qfaPreloadBuf.template Get<float>()[QFA_BT_CACHE_ELEMS];
-            QfaState().qfaQdCached_ = gs * QfaState().qfaTaskQdStride_ <= QFA_QD_CACHE_ELEMS;
-            if (QfaState().qfaQdCached_) {
-                if constexpr (OPTIMIZED_VECTOR_SERVICE) {
-                    const uint64_t headStride = QfaState().qfaQDescaleStrideToken;
-                    if (gs <= 65535U && headStride >= tokens && headStride - tokens <= 0x3FFFFFFFULL) {
-                        DataCopyExtParams cp(gs, tokens * sizeof(float), (headStride - tokens) * sizeof(float), 0U, 0U);
-                        DataCopyPadExtParams<float> pad(false, 0U, 0U, 0.0F);
-                        DataCopyPad(qd, QfaState().qfaQDescaleGm[qScaleBase + firstQ], cp, pad);
-                    } else {
-                        QfaState().qfaQdCached_ = false;
-                    }
-                } else {
-                    for (uint32_t g = 0U; g < gs; ++g) {
-                        DataCopyExtParams cp(1U, tokens * sizeof(float), 0U, 0U, 0U);
-                        DataCopyPadExtParams<float> pad(false, 0U, 0U, 0.0F);
-                        DataCopyPad(
-                            qd[g * QfaState().qfaTaskQdStride_],
-                            QfaState().qfaQDescaleGm[qScaleBase + firstQ + g * QfaState().qfaQDescaleStrideToken], cp,
-                            pad);
-                    }
-                }
-            }
-            SetFlag<HardEvent::MTE2_S>(EVENT_ID1);
-            WaitFlag<HardEvent::MTE2_S>(EVENT_ID1);
-            SetMSplitInfo(rows);
-            auto scales = QfaState().qfaJointQScaleBuf.template Get<float>();
-            if constexpr (OPTIMIZED_VECTOR_SERVICE) {
-                if (QfaState().qfaQdCached_ && mSplitInfo.vecDealM != 0U) {
-                    // Index and compact scales share existing scratch before any Softmax/Vec2 use.
-                    auto indices = tmpBuff1.template Get<uint32_t>();
-                    auto compact = tmpBuff1.template Get<float>()[2048U];
-                    const uint32_t count = mSplitInfo.vecDealM;
-                    if constexpr (SPLIT_FUSE) {
-                        // Gather fetches complete index blocks even for a short tail.
-                        Duplicate(indices, 0U, QfaState().hpStateRows);
-                    }
-                    SetFlag<HardEvent::V_S>(EVENT_ID2);
-                    WaitFlag<HardEvent::V_S>(EVENT_ID2);
-                    for (uint32_t r = 0U; r < count; ++r) {
-                        const uint32_t m = rowStart + mSplitInfo.vecStartM + r;
-                        const uint32_t index = (m % gs) * QfaState().qfaTaskQdStride_ + m / gs - firstQ;
-                        indices.SetValue(r, index * sizeof(float));
-                    }
-                    SetFlag<HardEvent::S_V>(EVENT_ID2);
-                    WaitFlag<HardEvent::S_V>(EVENT_ID2);
-                    Gather(compact, qd, indices, 0U, count);
-                    PipeBarrier<PIPE_V>();
-                    Muls(compact, compact, constInfo.scaleValue, count);
-                    PipeBarrier<PIPE_V>();
-                    if ((count & 7U) != 0U) {
-                        uint64_t tailMask[2] = {0xFFULL & ~((1ULL << (count & 7U)) - 1ULL), 0ULL};
-                        Duplicate(compact[count & ~7U], 0.0F, tailMask, 1U, 1U, 0U);
-                        PipeBarrier<PIPE_V>();
-                    }
-                    if constexpr (WIDE_ROW_SCALE) {
-                        // Materialize the Q scales once; hot Mul reads distinct bank groups.
-                        for (uint32_t col = 0U; col < 64U; col += 8U)
-                            Brcb(scales[col], compact, (count + 7U) / 8U, {8U, 64U});
-                    } else {
-                        Brcb(scales, compact, (count + 7U) / 8U, {1U, 8U});
-                    }
-                    PipeBarrier<PIPE_V>();
-                    return;
-                }
-            }
-            for (uint32_t r = 0U; r < mSplitInfo.vecDealM; ++r) {
-                const uint32_t m = rowStart + mSplitInfo.vecStartM + r;
-                const float value = QfaState().qfaQdCached_ ?
-                                        qd.GetValue((m % gs) * QfaState().qfaTaskQdStride_ + m / gs - firstQ) :
-                                        QfaState().qfaQDescaleGm.GetValue(qScaleBase + m / gs +
-                                                                          (m % gs) * QfaState().qfaQDescaleStrideToken);
-                constexpr uint32_t scaleCols = WIDE_ROW_SCALE ? 64U : 8U;
-                Duplicate(scales[r * scaleCols], value * constInfo.scaleValue, scaleCols);
-            }
-            PipeBarrier<PIPE_V>();
+        if (!QfaState().qfaPScaleLoaded_) {
+            QfaState().qfaPScaleCache_ = QfaState().qfaPScaleGm.GetValue(0U);
+            QfaState().qfaPScaleLoaded_ = true;
         }
+        QfaState().qfaVScaleCache_ = QfaState().qfaVDescaleGm.GetValue(head * QfaState().qfaVDescaleStrideHead);
+        const uint32_t pages = (kvLength + constInfo.kvCacheBlockSize - 1U) / constInfo.kvCacheBlockSize;
+        if (QfaState().planCachedBatch != batch) {
+            const auto btWar = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_MTE2));
+            SetFlag<HardEvent::S_MTE2>(btWar);
+            WaitFlag<HardEvent::S_MTE2>(btWar);
+            QfaState().planCachedBatch = batch;
+            QfaState().qfaTaskBtCount_ = pages <= QFA_BT_CACHE_ELEMS ? pages : 0U;
+            if (QfaState().qfaTaskBtCount_ != 0U) {
+                DataCopyExtParams cp(1U, pages * sizeof(int32_t), 0U, 0U, 0U);
+                DataCopyPadExtParams<int32_t> pad(false, 0U, 0U, 0);
+                DataCopyPad(QfaState().qfaPreloadBuf.template Get<int32_t>(),
+                            QfaState().qfaBlockTableGm[batch * constInfo.maxBlockNumPerBatch], cp, pad);
+            }
+        }
+        const uint32_t gs = constInfo.gSize;
+        const uint32_t firstQ = rowStart / gs;
+        const uint32_t tokens = (rowStart + rows - 1U) / gs - firstQ + 1U;
+        QfaState().qfaTaskQdStride_ = (tokens + 7U) & ~7U;
+        auto qd = QfaState().qfaPreloadBuf.template Get<float>()[QFA_BT_CACHE_ELEMS];
+        QfaState().qfaQdCached_ = gs * QfaState().qfaTaskQdStride_ <= QFA_QD_CACHE_ELEMS;
+        if (QfaState().qfaQdCached_) {
+            if constexpr (OPTIMIZED_VECTOR_SERVICE) {
+                const uint64_t headStride = QfaState().qfaQDescaleStrideToken;
+                if (gs <= 65535U && headStride >= tokens && headStride - tokens <= 0x3FFFFFFFULL) {
+                    DataCopyExtParams cp(gs, tokens * sizeof(float), (headStride - tokens) * sizeof(float), 0U, 0U);
+                    DataCopyPadExtParams<float> pad(false, 0U, 0U, 0.0F);
+                    DataCopyPad(qd, QfaState().qfaQDescaleGm[qScaleBase + firstQ], cp, pad);
+                } else {
+                    QfaState().qfaQdCached_ = false;
+                }
+            } else {
+                for (uint32_t g = 0U; g < gs; ++g) {
+                    DataCopyExtParams cp(1U, tokens * sizeof(float), 0U, 0U, 0U);
+                    DataCopyPadExtParams<float> pad(false, 0U, 0U, 0.0F);
+                    DataCopyPad(
+                        qd[g * QfaState().qfaTaskQdStride_],
+                        QfaState().qfaQDescaleGm[qScaleBase + firstQ + g * QfaState().qfaQDescaleStrideToken], cp,
+                        pad);
+                }
+            }
+        }
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID1);
+        WaitFlag<HardEvent::MTE2_S>(EVENT_ID1);
+        SetMSplitInfo(rows);
+        auto scales = QfaState().qfaJointQScaleBuf.template Get<float>();
+        if constexpr (OPTIMIZED_VECTOR_SERVICE) {
+            if (QfaState().qfaQdCached_ && mSplitInfo.vecDealM != 0U) {
+                // Index and compact scales share existing scratch before any Softmax/Vec2 use.
+                auto indices = tmpBuff1.template Get<uint32_t>();
+                auto compact = tmpBuff1.template Get<float>()[2048U];
+                const uint32_t count = mSplitInfo.vecDealM;
+                if constexpr (SPLIT_FUSE) {
+                    // Gather fetches complete index blocks even for a short tail.
+                    Duplicate(indices, 0U, QfaState().hpStateRows);
+                }
+                SetFlag<HardEvent::V_S>(EVENT_ID2);
+                WaitFlag<HardEvent::V_S>(EVENT_ID2);
+                for (uint32_t r = 0U; r < count; ++r) {
+                    const uint32_t m = rowStart + mSplitInfo.vecStartM + r;
+                    const uint32_t index = (m % gs) * QfaState().qfaTaskQdStride_ + m / gs - firstQ;
+                    indices.SetValue(r, index * sizeof(float));
+                }
+                SetFlag<HardEvent::S_V>(EVENT_ID2);
+                WaitFlag<HardEvent::S_V>(EVENT_ID2);
+                Gather(compact, qd, indices, 0U, count);
+                PipeBarrier<PIPE_V>();
+                Muls(compact, compact, constInfo.scaleValue, count);
+                PipeBarrier<PIPE_V>();
+                if ((count & 7U) != 0U) {
+                    uint64_t tailMask[2] = {0xFFULL & ~((1ULL << (count & 7U)) - 1ULL), 0ULL};
+                    Duplicate(compact[count & ~7U], 0.0F, tailMask, 1U, 1U, 0U);
+                    PipeBarrier<PIPE_V>();
+                }
+                if constexpr (WIDE_ROW_SCALE) {
+                    // Materialize the Q scales once; hot Mul reads distinct bank groups.
+                    for (uint32_t col = 0U; col < 64U; col += 8U)
+                        Brcb(scales[col], compact, (count + 7U) / 8U, {8U, 64U});
+                } else {
+                    Brcb(scales, compact, (count + 7U) / 8U, {1U, 8U});
+                }
+                PipeBarrier<PIPE_V>();
+                return;
+            }
+        }
+        for (uint32_t r = 0U; r < mSplitInfo.vecDealM; ++r) {
+            const uint32_t m = rowStart + mSplitInfo.vecStartM + r;
+            const float value = QfaState().qfaQdCached_ ?
+                                    qd.GetValue((m % gs) * QfaState().qfaTaskQdStride_ + m / gs - firstQ) :
+                                    QfaState().qfaQDescaleGm.GetValue(qScaleBase + m / gs +
+                                                                      (m % gs) * QfaState().qfaQDescaleStrideToken);
+            constexpr uint32_t scaleCols = WIDE_ROW_SCALE ? 64U : 8U;
+            Duplicate(scales[r * scaleCols], value * constInfo.scaleValue, scaleCols);
+        }
+        PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void QfaWriteNeutralFdPartial(uint32_t rows, uint32_t dim)
     {
-        if constexpr (!QFA_INT8) {
-            return;
-        }
         if (rows == 0U || dim == 0U) {
             return;
         }
@@ -1772,13 +1696,10 @@ public:
                                               uint32_t splitCount, uint32_t rowBlockStart = 0U,
                                               uint32_t rowBlockCount = ~0U, uint32_t fdRowSize = 16U)
     {
-        if constexpr (!QFA_INT8) {
-            return;
-        }
         const uint32_t groupSize = static_cast<uint32_t>(constInfo.gSize);
         const uint32_t headDim = WIDE_ROW_SCALE ? 128U : static_cast<uint32_t>(constInfo.headDim);
-        if (groupSize == 0U || (!QfaPolicy::HOST_PLAN && groupSize > 16U) || headDim == 0U ||
-            headDim > constInfo.headDimAlign || splitCount == 0U || tokenCount == 0U) {
+        if (groupSize == 0U || headDim == 0U || headDim > constInfo.headDimAlign || splitCount == 0U ||
+            tokenCount == 0U) {
             return;
         }
 #if defined(QFA_A3_COMPILE_JOINT_ONLY)
@@ -1789,9 +1710,9 @@ public:
         constexpr uint32_t QFA_FD_ROW_BLOCK = 16U;
         const uint32_t logicalRows = OPTIMIZED_VECTOR_SERVICE && fdRowSize == 8U ? 8U : 16U;
         const uint32_t rowStride = WIDE_ROW_SCALE ? 128U : constInfo.headDimAlign;
-        const uint32_t mRows = QfaFdRows(tokenCount);
+        const uint32_t mRows = QfaFdRows();
         const uint32_t qHeadNum = static_cast<uint32_t>(constInfo.qHeadNum);
-        const uint64_t taskSlot = QfaFdPrefix(task, splitCount);
+        const uint64_t taskSlot = QfaFdPrefix();
 
         LocalTensor<float> outAcc =
             COMPACT_D256 ? QfaState().hpPvBuf.template Get<float>() : tmpBuff1.template Get<float>();
@@ -2012,10 +1933,8 @@ public:
             if (writeLse)
                 WriteLse(denom, globalMax, rowCount, QfaFdGlobalRow(rowBase),
                          static_cast<uint64_t>(kvHead) * groupSize * QfaState().qfaQDescaleStrideToken + tokenStart);
-            if constexpr (QfaPolicy::HOST_PLAN) {
-                Maxs(denom, denom, 1.0E-10F, rowCount);
-                PipeBarrier<PIPE_V>();
-            }
+            Maxs(denom, denom, 1.0E-10F, rowCount);
+            PipeBarrier<PIPE_V>();
             if (QfaState().qfaJointRoute_) {
                 Brcb(denomRows, denom, (rowCount + 7U) / 8U, {1U, 8U});
             } else {
@@ -2083,17 +2002,17 @@ public:
         const uint32_t groupSize = static_cast<uint32_t>(constInfo.gSize);
         const uint32_t headDim = static_cast<uint32_t>(constInfo.headDim);
         const uint32_t srcStride = constInfo.headDimAlign;
-        const uint32_t mRows = QfaFdRows(tokenCount);
+        const uint32_t mRows = QfaFdRows();
         const uint32_t rowBase = rowBlock * ROW_BLOCK;
         if (rowBase >= mRows)
             return;
         const uint32_t R = mRows - rowBase < ROW_BLOCK ? mRows - rowBase : ROW_BLOCK;
         if (!QfaState().qfaJointRoute_ || headDim != 256U || srcStride != 256U || rowBase + R > mRows ||
-            colStart + D > headDim || splitCount > (QfaPolicy::HOST_PLAN ? 32U : 16U)) {
+            colStart + D > headDim || splitCount > 32U) {
             return;
         }
         AscendC::ICachePreLoad(2);
-        const uint64_t taskSlot = QfaFdPrefix(task, splitCount);
+        const uint64_t taskSlot = QfaFdPrefix();
         LocalTensor<float> outAcc =
             COMPACT_D256 ? QfaState().hpPvBuf.template Get<float>() : tmpBuff1.template Get<float>();
         LocalTensor<float> denomRows = tmpBuff1.template Get<float>()[COMPACT_D256 ? 0U : R * D];
@@ -2162,10 +2081,8 @@ public:
         if (writeLse && colStart == 0U)
             WriteLse(denom, globalMax, R, QfaFdGlobalRow(rowBase),
                      static_cast<uint64_t>(kvHead) * groupSize * QfaState().qfaQDescaleStrideToken + tokenStart);
-        if constexpr (QfaPolicy::HOST_PLAN) {
-            Maxs(denom, denom, 1.0E-10F, R);
-            PipeBarrier<PIPE_V>();
-        }
+        Maxs(denom, denom, 1.0E-10F, R);
+        PipeBarrier<PIPE_V>();
         Brcb(denomRows, denom, (R + 7U) / 8U, {1U, 8U});
         PipeBarrier<PIPE_V>();
         fa_base_vector::RowDivs<float>(outAcc, outAcc, denomRows, R, D, D);
