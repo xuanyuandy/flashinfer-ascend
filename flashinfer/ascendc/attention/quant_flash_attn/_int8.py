@@ -61,10 +61,7 @@ IMPLEMENTATIONS = AscendCImplementation.for_targets(
                   f"{UPSTREAM}/attention/fused_infer_attention_score/op_kernel/arch22"),
         shared_headers=(
             "csrc/kernels/attention/common/op_kernel/const_def.h",
-            "csrc/kernels/attention/common/op_kernel/memcopy/copy_ub_to_gm.h",
             "csrc/kernels/attention/common/op_kernel/memcopy/fa_gm_tensor.h",
-            "csrc/kernels/attention/common/op_kernel/memcopy/fa_ub_tensor.h",
-            "csrc/kernels/attention/common/op_kernel/memcopy/gm_coord.h",
             "csrc/kernels/attention/common/op_kernel/memcopy/gm_layout.h",
             "csrc/kernels/attention/common/op_kernel/memcopy/offset_calculator_v2.h",
             "csrc/kernels/attention/common/op_kernel/memcopy/parser.h",

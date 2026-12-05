@@ -12,7 +12,6 @@
 #define QUANT_FLASH_ATTN_A8_C8_CUBE_H_
 
 #include "kernel_operator.h"
-#include "kernel_operator_list_tensor_intf.h"
 #include "lib/matmul_intf.h"
 #include "quant_flash_attn_a8_c8_kernel_tiling.h"
 #include "quant_flash_attn_metadata_paged.h"
@@ -136,7 +135,8 @@ using QuantFlashAttnA8C8::FLOAT_INF;
 using QuantFlashAttnA8C8::BUFFER_SIZE_BYTE_8K;
 using QuantFlashAttnA8C8::BUFFER_SIZE_BYTE_16K;
 using fa_base_vector::RowMuls;
-#include "attention/fused_infer_attention_score/op_kernel/arch22/fia_block_vec_nonquant.h"
+#include "attention/common/op_kernel/memcopy/attn_copy_gm_to_l1.h"
+#include "../../../common/op_kernel/memcopy/fa_gm_tensor.h"
 using namespace AttentionCommon;
 using namespace fa_base_vector;
 
@@ -169,7 +169,12 @@ class QfaInt8Cube : private QfaHostPlanPolicy::CubeState {
     using MM_OUT_T = int32_t;
     using MM1_GM_T = int32_t;
     using MM2_GM_T = int32_t;
-    static constexpr GmFormat KV_FORMAT = GetKVFormat<FIAT::kvLayout, true>();
+    static constexpr FIA_LAYOUT KV_LAYOUT = FIAT::kvLayout;
+    static_assert(KV_LAYOUT == FIA_LAYOUT::BSH || KV_LAYOUT == FIA_LAYOUT::BNSD || KV_LAYOUT == FIA_LAYOUT::NZ,
+                  "INT8 QFA requires a paged KV layout");
+    static constexpr GmFormat KV_FORMAT =
+        KV_LAYOUT == FIA_LAYOUT::BSH ? GmFormat::PA_BnBsND :
+        KV_LAYOUT == FIA_LAYOUT::BNSD ? GmFormat::PA_BnNBsD : GmFormat::PA_NZ;
     struct CFG {
         static constexpr bool ENABLE_UNIFLAG = false;
         static constexpr uint32_t PRELOAD_NUM = SPLIT_FUSE && !D128_GQA ? 3U : 2U;
@@ -339,18 +344,10 @@ public:
         QfaState().qfaQDescaleStrideToken = params.qfaQDescaleStrideToken;
         QfaState().qfaVDescaleStrideHead = params.qfaVDescaleStrideHead;
     }
-    __aicore__ inline void Init(
-        __gm__ uint8_t* query, __gm__ uint8_t* key, __gm__ uint8_t* value, __gm__ uint8_t* pseShift,
-        __gm__ uint8_t* attenMask, __gm__ uint8_t* actualSeqLengthsQ, __gm__ uint8_t* actualSeqLengths,
-        __gm__ uint8_t* deqScale1, __gm__ uint8_t* quantScale1, __gm__ uint8_t* deqScale2, __gm__ uint8_t* quantScale2,
-        __gm__ uint8_t* quantOffset2, __gm__ uint8_t* antiquantScale, __gm__ uint8_t* antiquantOffset,
-        __gm__ uint8_t* blockTable, __gm__ uint8_t* queryPaddingSize, __gm__ uint8_t* kvPaddingSize,
-        __gm__ uint8_t* keyAntiquantScale, __gm__ uint8_t* keyAntiquantOffset, __gm__ uint8_t* valueAntiquantScale,
-        __gm__ uint8_t* valueAntiquantOffset, __gm__ uint8_t* keySharedPrefix, __gm__ uint8_t* valueSharedPrefix,
-        __gm__ uint8_t* actualSharedPrefixLen, __gm__ uint8_t* queryRope, __gm__ uint8_t* keyRope,
-        __gm__ uint8_t* keyRopeAntiquantScale, __gm__ uint8_t* attentionOut, __gm__ uint8_t* softmaxLse)
+    __aicore__ inline void Init(__gm__ uint8_t* query, __gm__ uint8_t* key, __gm__ uint8_t* value,
+                                __gm__ uint8_t* cuSeqLensQ, __gm__ uint8_t* blockTable)
     {
-        QfaState().cuSeqLengthsQ = reinterpret_cast<__gm__ int32_t*>(actualSeqLengthsQ);
+        QfaState().cuSeqLengthsQ = reinterpret_cast<__gm__ int32_t*>(cuSeqLensQ);
         blockTableGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(blockTable));
         const uint32_t qkTensorD =
             constInfo.ropeSplitMode ? constInfo.headDim : constInfo.headDim + constInfo.headDimRope;
@@ -1215,8 +1212,7 @@ public:
 // QFA FP32 vector service. Generic queues and output support are inherited unchanged.
 template <typename FIAT, bool OPTIMIZED_VECTOR_SERVICE = false, uint32_t ROW_BATCH = 0U, bool WIDE_ROW_SCALE = false,
           bool HEAD_PAIR = false, bool COMPACT_D256 = false, bool SPLIT_FUSE = false, bool D128_GQA = false>
-class QfaHighPrecisionVec : private QfaHostPlanPolicy::VecState, public FiaBlockVecNonQuant<FIAT> {
-    using Base = FiaBlockVecNonQuant<FIAT>;
+class QfaHighPrecisionVec : private QfaHostPlanPolicy::VecState {
     using QfaPolicy = QfaHostPlanPolicy;
 
 public:
@@ -1276,8 +1272,8 @@ public:
     static constexpr bool HIGH_PRECISION = true;
     using T = float;
     using COMPUTE_T = float;
-    using KV_T = int8_t;
-    using OUT_T = bfloat16_t;
+    using KV_T = typename FIAT::kvType;
+    using OUT_T = typename FIAT::outputType;
     using MM1_GM_T = int32_t;
     using MM2_GM_T = int32_t;
     static constexpr uint32_t QFA_BT_CACHE_ELEMS = 512U;
@@ -1365,30 +1361,49 @@ public:
         }
     }
 
-    using Base::constInfo;
-    using Base::mSplitInfo;
-    using Base::tmpBuff1;
-    using Base::inputQue1;
-    using Base::outputQue1;
-    using Base::outputQue2;
-    using Base::softmaxMaxBuff;
-    using Base::softmaxExpBuff;
-    using Base::softmaxSumBuff;
-    using Base::softmaxMaxDefaultBuff;
-    using Base::softmaxSumDefaultBuff;
-    using Base::softmaxMaxUb;
-    using Base::softmaxSumUb;
-    using Base::softmaxExpUb;
-    using Base::softmaxMaxDefaultUb;
-    using Base::softmaxSumDefaultUb;
-    using Base::vec1ResGm;
-    using Base::vec2ResGm;
-    using Base::accumOutGm;
-    using Base::lseMaxFdGm;
-    using Base::lseSumFdGm;
-    using Base::attentionOutGm;
-    using Base::mm1ResGm;
-    using Base::mm2ResGm;
+private:
+    ConstInfo constInfo{};
+    MSplitInfo mSplitInfo{};
+
+    GlobalTensor<float> mm1ResGm;
+    GlobalTensor<KV_T> vec1ResGm;
+    GlobalTensor<float> mm2ResGm;
+    GlobalTensor<float> vec2ResGm;
+    GlobalTensor<float> lseSumFdGm;
+    GlobalTensor<float> lseMaxFdGm;
+    GlobalTensor<float> accumOutGm;
+    GlobalTensor<OUT_T> attentionOutGm;
+
+    TQue<QuePosition::VECIN, 1> inputQue1;
+    TQue<QuePosition::VECOUT, 1> outputQue1;
+    TQue<QuePosition::VECOUT, 1> outputQue2;
+    TBuf<> tmpBuff1;
+    TBuf<> softmaxMaxBuff;
+    TBuf<> softmaxExpBuff;
+    TBuf<> softmaxSumBuff;
+    TBuf<> softmaxMaxDefaultBuff;
+    TBuf<> softmaxSumDefaultBuff;
+
+    LocalTensor<float> softmaxMaxDefaultUb;
+    LocalTensor<float> softmaxSumDefaultUb;
+    LocalTensor<float> softmaxMaxUb;
+    LocalTensor<float> softmaxSumUb;
+    LocalTensor<float> softmaxExpUb;
+
+public:
+    __aicore__ inline void InitParams(const ConstInfo& info)
+    {
+        constInfo = info;
+    }
+
+    __aicore__ inline void InitFlashDecodeGlobalTensor(GlobalTensor<float> partialOut,
+                                                      GlobalTensor<float> partialMax,
+                                                      GlobalTensor<float> partialSum)
+    {
+        accumOutGm = partialOut;
+        lseMaxFdGm = partialMax;
+        lseSumFdGm = partialSum;
+    }
 
     __aicore__ inline void InitVec1GlobalTensor(GlobalTensor<int8_t> p, GlobalTensor<int32_t> s)
     {
@@ -1477,29 +1492,14 @@ public:
         return row + QfaState().planFdRow;
     }
 
-    __aicore__ inline void Init(__gm__ uint8_t* query, __gm__ uint8_t* key, __gm__ uint8_t* value,
-                                __gm__ uint8_t* pseShift, __gm__ uint8_t* attenMask, __gm__ uint8_t* actualSeqLengthsQ,
-                                __gm__ uint8_t* actualSeqLengths, __gm__ uint8_t* deqScale1,
-                                __gm__ uint8_t* quantScale1, __gm__ uint8_t* deqScale2, __gm__ uint8_t* quantScale2,
-                                __gm__ uint8_t* quantOffset2, __gm__ uint8_t* antiquantScale,
-                                __gm__ uint8_t* antiquantOffset, __gm__ uint8_t* blockTable,
-                                __gm__ uint8_t* queryPaddingSize, __gm__ uint8_t* kvPaddingSize,
-                                __gm__ uint8_t* keyAntiquantScale, __gm__ uint8_t* keyAntiquantOffset,
-                                __gm__ uint8_t* valueAntiquantScale, __gm__ uint8_t* valueAntiquantOffset,
-                                __gm__ uint8_t* keySharedPrefix, __gm__ uint8_t* valueSharedPrefix,
-                                __gm__ uint8_t* actualSharedPrefixLen, __gm__ uint8_t* queryRope,
-                                __gm__ uint8_t* keyRope, __gm__ uint8_t* keyRopeAntiquantScale,
-                                __gm__ uint8_t* learnableSink, __gm__ uint8_t* attentionOut, __gm__ uint8_t* softmaxLse)
+    __aicore__ inline void Init(__gm__ uint8_t* qDescale, __gm__ uint8_t* kDescale, __gm__ uint8_t* vDescale,
+                                __gm__ uint8_t* pScale, __gm__ uint8_t* blockTable, __gm__ uint8_t* out)
     {
-        Base::Init(query, key, value, pseShift, attenMask, actualSeqLengthsQ, actualSeqLengths, deqScale1, quantScale1,
-                   deqScale2, quantScale2, quantOffset2, antiquantScale, antiquantOffset, blockTable, queryPaddingSize,
-                   kvPaddingSize, keyAntiquantScale, keyAntiquantOffset, valueAntiquantScale, valueAntiquantOffset,
-                   keySharedPrefix, valueSharedPrefix, actualSharedPrefixLen, queryRope, keyRope, keyRopeAntiquantScale,
-                   learnableSink, attentionOut, softmaxLse);
-        QfaState().qfaQDescaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(deqScale1));
-        QfaState().qfaKDescaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(antiquantScale));
-        QfaState().qfaVDescaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(deqScale2));
-        QfaState().qfaPScaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(quantScale1));
+        attentionOutGm.SetGlobalBuffer(reinterpret_cast<__gm__ OUT_T*>(out));
+        QfaState().qfaQDescaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(qDescale));
+        QfaState().qfaKDescaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(kDescale));
+        QfaState().qfaVDescaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(vDescale));
+        QfaState().qfaPScaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(pScale));
         QfaState().qfaBlockTableGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(blockTable));
     }
 
@@ -3508,9 +3508,7 @@ public:
         FiaCubeType cube;
         cube.InitQfaParams(BuildQfaParams());
         cube.InitParams(constInfo);
-        cube.Init(q, k, v, nullptr, nullptr, cuSeqLensQ, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                  nullptr, blockTable, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                  nullptr, nullptr, nullptr, out, nullptr);
+        cube.Init(q, k, v, cuSeqLensQ, blockTable);
         cube.SetQfaKvStrides(*tiling_);
 
         AscendC::GlobalTensor<S_T> gS;
@@ -3658,10 +3656,6 @@ public:
         }
 
         AttentionCommon::ConstInfo constInfo = BuildConstInfo();
-        // The FIA TND output offset calculator needs a real cumulative cu_seqlens_q
-        // (uint64) for batch token prefixes; convert the int32 input in workspace.
-        __gm__ uint8_t* actualSeqQArg = nullptr;
-        const uint64_t coreBase0 = static_cast<uint64_t>(coreIdx) * workspaceLayout_.stride;
 
         FiaVecType vec;
         vec.QfaState().qfaShortQRoute_ = tiling_->shortQRoute != 0U;
@@ -3678,9 +3672,7 @@ public:
         }
         vec.InitQfaParams(qfaParams);
         vec.InitParams(constInfo);
-        vec.Init(nullptr, nullptr, nullptr, nullptr, nullptr, actualSeqQArg, nullptr, qDescale, pScale, vDescale,
-                 nullptr, nullptr, kDescale, nullptr, blockTable, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, out, nullptr);
+        vec.Init(qDescale, kDescale, vDescale, pScale, blockTable, out);
 
         const uint64_t coreBase = static_cast<uint64_t>(coreIdx) * workspaceLayout_.stride;
         AscendC::GlobalTensor<S_T> gS;
