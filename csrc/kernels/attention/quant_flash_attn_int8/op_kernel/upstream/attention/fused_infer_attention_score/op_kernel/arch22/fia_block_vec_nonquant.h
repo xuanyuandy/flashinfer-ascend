@@ -27,7 +27,7 @@
 #include "fia_public_define.h"
 #include "memory_copy.h"
 #include "post_quant.h"
-#include "../../../common/op_kernel/const_def.h"
+#include "../../../../../../../common/op_kernel/const_def.h"
 
 using namespace AttentionCommon;
 using AscendC::CrossCoreSetFlag;

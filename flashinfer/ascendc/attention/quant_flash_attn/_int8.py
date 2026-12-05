@@ -4,7 +4,7 @@ from flashinfer.ascendc.definition import AscendCImplementation, BuildConfig, Na
 from flashinfer.ascendc.attention.quant_flash_attn.runner import admission, make_runner
 from flashinfer.jit.aclnn_contract import AttributeParameter
 from flashinfer.jit.recipe import ShapeConstraint, TensorParameter
-from flashinfer.operators.attention.quant_flash_attn_int8.operator import OPERATOR
+from flashinfer.operators.attention.quant_flash_attn.operator import OPERATOR
 from flashinfer.operators.author_api import Support
 from flashinfer.runtime.targets import ARCH22_SOCS
 
@@ -47,16 +47,29 @@ UPSTREAM = "op_kernel/upstream"
 
 IMPLEMENTATIONS = AscendCImplementation.for_targets(
     operator=OPERATOR,
+    source_dir="csrc/kernels/attention/quant_flash_attn_int8",
     support=Support(soc_models=ARCH22_SOCS, dtypes=("int8", "float32", "int32", "bfloat16", "none")),
     binding=NativeBinding(tensors=TENSORS, attributes=ATTRIBUTES,
                           dimensions=tuple(ShapeConstraint(name, 1, 2**31 - 1) for name in DIMENSIONS)),
     build=BuildConfig(
+        recipe_id="quant_flash_attn_int8",
         device="op_kernel/quant_flash_attn_int8.cpp",
         host=("op_host/quant_flash_attn_int8_def.cpp",),
         op_type="FiQuantFlashAttnInt8", tiling="FiQuantFlashAttnInt8Tiling",
         device_entry="fi_quant_flash_attn_int8", cmake="CMakeLists.txt",
         includes=("op_kernel", "op_host", UPSTREAM,
                   f"{UPSTREAM}/attention/fused_infer_attention_score/op_kernel/arch22"),
+        shared_headers=(
+            "csrc/kernels/attention/common/op_kernel/const_def.h",
+            "csrc/kernels/attention/common/op_kernel/memcopy/copy_ub_to_gm.h",
+            "csrc/kernels/attention/common/op_kernel/memcopy/fa_gm_tensor.h",
+            "csrc/kernels/attention/common/op_kernel/memcopy/fa_ub_tensor.h",
+            "csrc/kernels/attention/common/op_kernel/memcopy/gm_coord.h",
+            "csrc/kernels/attention/common/op_kernel/memcopy/gm_layout.h",
+            "csrc/kernels/attention/common/op_kernel/memcopy/offset_calculator_v2.h",
+            "csrc/kernels/attention/common/op_kernel/memcopy/parser.h",
+            "csrc/kernels/attention/common/op_kernel/vector_common.h",
+        ),
     ),
     workspace_bound=512 * 1024 * 1024,
     admission=admission,

@@ -12,6 +12,7 @@
 | 独立 dense CATLASS | `single_prefill_with_kv_cache_catlass` | Ascend910B/Ascend910C/Ascend950、本仓 AOT，允许声明范围内的缺包 JIT |
 | MLA sparse | `sparse_flash_attention` | Ascend910B/Ascend910C 共用 arch22、本仓 AOT-only；没有同 op 的 CANN/Triton 生产实现 |
 | C4A4 分页 GQA | `quant_flash_attn_metadata`、`quant_flash_attn` | 面向 Ascend950 的 AICPU 调度与 Ascend C AOT 实现 |
+| INT8 分页 GQA | `quant_flash_attn_metadata`、`quant_flash_attn` | Ascend910B/Ascend910C，使用 `quant_mode=12` |
 | 分组 QKV 重排 | `permute_qkv(q, k, v, split_size)` | Ascend910B/Ascend910C，arch22 向量核 AOT |
 
 普通 single 的 auto 会读取全局默认，普通 batch Tensor 的非 reference plan 分支固定请求 cann；它们不是任意后端的统一占位接口。完整规则见 [后端路由](../concepts/backend-routing.md)。
@@ -178,7 +179,7 @@ Ascend950 上可以在同一张 ACLGraph 中先调用 `quant_flash_attn_metadata
 
 ## arch22 INT8 分页 QuantFlashAttention
 
-`flashinfer.quant_flash_attn_int8_metadata` 生成连续 INT32 `[2, 4096]` V6 调度表，`flashinfer.quant_flash_attn_int8` 使用该调度表读取已写入的 INT8 KV cache。Q 和 BF16 输出为 TND，K/V 支持 `PA_NZ`、`PA_BNBD` 和 `PA_BBND`。本接口要求张量连续，并使用物理 ND Tensor 承载指定逻辑布局。
+Ascend910B 和 Ascend910C 使用现有的 `flashinfer.quant_flash_attn_metadata` 和 `flashinfer.quant_flash_attn`，两处均传入 `quant_mode=12`。metadata 接口生成连续 INT32 `[2, 4096]` V6 调度表，主算子使用该调度表读取已写入的 INT8 KV cache，并要求传入 `p_scale`。Q 和 BF16 输出为 TND，Q descale 为 NT，K/V 支持 `PA_NZ`、`PA_BNBD` 和 `PA_BBND`。张量须连续，物理格式为 ND。省略 `quant_mode` 时沿用 Ascend950 C4A4 的默认值 `5` 和对应的调度表格式。
 
 | 参数 | 形状或语义 |
 | --- | --- |
@@ -191,11 +192,12 @@ Ascend950 上可以在同一张 ACLGraph 中先调用 `quant_flash_attn_metadata
 | `return_softmax_lse` | 开启时返回 FP32 `[Hq, T]`，关闭时第二个输出为空 |
 
 ```python
-options = dict(layout_kv="PA_NZ", mask_mode=3, max_seqlen_q=max_q, max_seqlen_kv=max_kv)
-metadata = flashinfer.quant_flash_attn_int8_metadata(
+options = dict(quant_mode=12, layout_kv="PA_NZ", mask_mode=3,
+               max_seqlen_q=max_q, max_seqlen_kv=max_kv)
+metadata = flashinfer.quant_flash_attn_metadata(
     num_heads_q, num_heads_kv, head_dim, cu_seqlens_q, seqused_kv, **options,
 )
-out, lse = flashinfer.quant_flash_attn_int8(
+out, lse = flashinfer.quant_flash_attn(
     q, k, v, q_descale, k_descale, v_descale,
     block_table=block_table, p_scale=p_scale, cu_seqlens_q=cu_seqlens_q,
     seqused_kv=seqused_kv, metadata=metadata, softmax_scale=head_dim**-0.5,

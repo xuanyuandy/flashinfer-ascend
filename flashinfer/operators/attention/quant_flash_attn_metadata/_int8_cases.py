@@ -23,7 +23,7 @@ def sample(torch, torch_npu, *, dim, q_lengths, kv_lengths, layout="PA_NZ", mask
     )
     result[0, 15:17] = torch.tensor((q_max, kv_max), dtype=torch.int32)
     return (4, 2, dim, cu_q, used_kv), dict(
-        layout_kv=layout, mask_mode=mask, max_seqlen_q=q_max, max_seqlen_kv=kv_max,
+        quant_mode=12, layout_kv=layout, mask_mode=mask, max_seqlen_q=q_max, max_seqlen_kv=kv_max,
     ), result
 
 

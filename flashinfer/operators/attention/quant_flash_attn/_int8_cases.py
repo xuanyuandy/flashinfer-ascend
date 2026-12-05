@@ -13,7 +13,7 @@ TOLERANCES = ((0.0078125, 0.008), (0.001, 0.001))
 
 
 def sample(torch, torch_npu, *, q_lengths, kv_lengths, dim, layout, page=128):
-    from flashinfer import quant_flash_attn_int8_metadata
+    from flashinfer import quant_flash_attn_metadata
 
     device = torch.device("npu", torch.npu.current_device())
     heads, kv_heads = 4, 2
@@ -50,8 +50,9 @@ def sample(torch, torch_npu, *, q_lengths, kv_lengths, dim, layout, page=128):
         key, value = (tensor.transpose(1, 2).contiguous() for tensor in (key, value))
     cu_q = torch.tensor((0, *accumulate(q_lengths)), dtype=torch.int32, device=device)
     used_kv = torch.tensor(kv_lengths, dtype=torch.int32, device=device)
-    common = dict(max_seqlen_q=max(q_lengths), max_seqlen_kv=max(kv_lengths), layout_kv=layout, mask_mode=3)
-    schedule = quant_flash_attn_int8_metadata(heads, kv_heads, dim, cu_q, used_kv, **common)
+    common = dict(quant_mode=12, max_seqlen_q=max(q_lengths), max_seqlen_kv=max(kv_lengths),
+                  layout_kv=layout, mask_mode=3)
+    schedule = quant_flash_attn_metadata(heads, kv_heads, dim, cu_q, used_kv, **common)
     args = (
         torch.ones((q_count, heads, dim), dtype=torch.int8, device=device),
         torch_npu.npu_format_cast(key.to(device), 2), torch_npu.npu_format_cast(value.to(device), 2),

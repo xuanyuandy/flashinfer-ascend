@@ -15,11 +15,11 @@
 #ifndef COPY_GM_TO_L1_H
 #define COPY_GM_TO_L1_H
 
-#include "gm_layout.h"
+#include "../../../../../../../common/op_kernel/memcopy/gm_layout.h"
 #include "fa_l1_tensor.h"
-#include "gm_coord.h"
-#include "offset_calculator_v2.h"
-#include "../const_def.h"
+#include "../../../../../../../common/op_kernel/memcopy/gm_coord.h"
+#include "../../../../../../../common/op_kernel/memcopy/offset_calculator_v2.h"
+#include "../../../../../../../common/op_kernel/const_def.h"
 
 #if (__NPU_ARCH__ == 2201)
 #define ATTN_HAS_HIFP4_TYPE 0

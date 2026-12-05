@@ -140,7 +140,7 @@ struct QfaHostPlanPolicy : QfaInt8Policy {
 #include "attention/common/op_kernel/array.h"
 #include "attention/common/op_kernel/axis.h"
 #include "attention/fused_infer_attention_score/op_kernel/arch22/kernel_common.h"
-#include "attention/common/op_kernel/vector_common.h"
+#include "../../../common/op_kernel/vector_common.h"
 // The unchanged FIA header expects these names from its including kernel.
 // Supply that context in QFA without altering the FIA implementation.
 namespace QuantFlashAttnA8C8 {

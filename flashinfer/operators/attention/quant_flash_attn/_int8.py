@@ -2,7 +2,7 @@
 
 import math
 
-from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
+from flashinfer.operators import Invocation, OutputSpec
 
 INPUTS = (
     "q", "k", "v", "q_descale", "k_descale", "v_descale", "block_table", "p_scale",
@@ -16,6 +16,9 @@ MAX_BATCH = 256
 
 
 def check_options(args):
+    if (args["layout_q"] != "TND" or args["layout_out"] != "TND"
+            or args["layout_q_descale"] not in (None, "NT")):
+        raise ValueError("INT8 QFA requires TND Q/output and NT Q descale")
     if args["layout_kv"] not in LAYOUTS or args["mask_mode"] not in (0, 3):
         raise ValueError("INT8 QFA requires PA_NZ, PA_BNBD or PA_BBND and mask_mode 0 or 3")
     for name in ("max_seqlen_q", "max_seqlen_kv"):
@@ -38,6 +41,12 @@ def check_storage(layouts, tensors):
 
 def infer(args, layouts):
     check_options(args)
+    if args["p_scale"] is None:
+        raise ValueError("quant_mode=12 requires p_scale")
+    if args["attn_mask"] is not None or args["win_left"] != -1 or args["win_right"] != -1:
+        raise ValueError("INT8 QFA uses mask_mode and requires unrestricted windows")
+    if args["quant_schema"] != 2:
+        raise ValueError("quant_schema is configurable only with quant_mode=5")
     scale = args["softmax_scale"]
     if not math.isfinite(scale) or not 0 < scale <= 3.4028234663852886e38:
         raise ValueError("softmax_scale must be positive and finite as float32")
@@ -82,16 +91,3 @@ def infer(args, layouts):
         OutputSpec((tokens, q_heads, dim), "bfloat16", q.device),
         OutputSpec((q_heads, tokens) if args["return_softmax_lse"] else (0,), "float32", q.device),
     ), {name: args[name] for name in ATTRIBUTES}, inference=None)
-
-
-OPERATOR = OperatorDefinition(
-    name="quant_flash_attn_int8", domain="attention", op="attention.quant_flash_attn_int8", infer=infer,
-    schema=(
-        "(Tensor q, Tensor k, Tensor v, Tensor q_descale, Tensor k_descale, Tensor v_descale, "
-        "*, Tensor block_table, Tensor p_scale, Tensor cu_seqlens_q, Tensor seqused_kv, Tensor metadata, "
-        "Tensor? seqused_q=None, str layout_kv='PA_NZ', float softmax_scale=1., int mask_mode=0, "
-        "int max_seqlen_q=-1, int max_seqlen_kv=-1, bool return_softmax_lse=False) -> (Tensor, Tensor)"
-    ),
-    output_names=("attn_out", "softmax_lse"),
-    description="Arch22 INT8 paged MHA/GQA with BF16 output and optional FP32 LSE.",
-)

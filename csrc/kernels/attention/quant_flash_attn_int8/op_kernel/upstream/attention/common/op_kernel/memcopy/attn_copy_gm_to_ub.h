@@ -15,11 +15,11 @@
 #ifndef COPY_GM_TO_UB_H
 #define COPY_GM_TO_UB_H
 
-#include "gm_layout.h"
-#include "gm_coord.h"
-#include "fa_ub_tensor.h"
-#include "offset_calculator_v2.h"
-#include "../const_def.h"
+#include "../../../../../../../common/op_kernel/memcopy/gm_layout.h"
+#include "../../../../../../../common/op_kernel/memcopy/gm_coord.h"
+#include "../../../../../../../common/op_kernel/memcopy/fa_ub_tensor.h"
+#include "../../../../../../../common/op_kernel/memcopy/offset_calculator_v2.h"
+#include "../../../../../../../common/op_kernel/const_def.h"
 
 // GM->UB
 /*
