@@ -21,6 +21,7 @@ distributions.
 | `csrc/kernels/gemm/gmm_local_exp/` | ops-transformer, `experimental/gmm/gmm_local_exp/` and `experimental/gmm/common/tiling_utils.h` | `11d635fadd0cb2eed327b8a40457c2c33cf8e4cd` (PR #12993) |
 | `csrc/kernels/gemm/gmm_local_exp_with_zero/` | ops-transformer, `experimental/gmm/gmm_local_exp_with_zero/` and `experimental/gmm/common/tiling_utils.h` | `11d635fadd0cb2eed327b8a40457c2c33cf8e4cd` (PR #12993) |
 | `csrc/kernels/attention/block_indexer_rearrange/` | cann/ops-transformer, `experimental/attention/block_indexer_rearrange/` | master commit `0a67a402de04fd451a6537883bdb214e4fb49bfb` |
+| `csrc/kernels/attention/quant_flash_attn_int8/` and `csrc/kernels/attention/quant_flash_attn_int8_metadata/` | cann/ops-transformer, arch22 paged QFA, V6 metadata and the FIA headers they include | `782fe6a1cfb185fa74d0b056a2ab310d3ea5750c` (PR #16917) |
 
 These sources include local adaptations for FlashInfer's operator definitions,
 tiling, workspace, native entry points and supported input envelopes. Original
