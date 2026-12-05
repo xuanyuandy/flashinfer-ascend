@@ -8,12 +8,11 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#include "quant_flash_attn_tiling_a8c8_host.h"
 #include "quant_flash_attn_tiling_a8c8.h"
 #include "../qfa_tiling_info.h"
 #include "../host_checks.h"
 #include "tiling/platform/platform_ascendc.h"
-#include "quant_flash_attn_tiling_data_a8c8.h"
+#include "../../op_kernel/arch22/quant_flash_attn_a8_c8_kernel_tiling.h"
 #include "ascendc/host_api/tiling/template_argument.h"
 #include "../../op_kernel/arch22/quant_flash_attn_tiling_data_int8.h"
 #include "../../op_kernel/arch22/quant_flash_attn_metadata_paged.h"

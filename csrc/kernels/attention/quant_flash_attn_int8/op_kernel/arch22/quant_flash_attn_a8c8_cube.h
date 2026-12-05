@@ -17,14 +17,6 @@
 #include "quant_flash_attn_a8_c8_kernel_tiling.h"
 #include "quant_flash_attn_metadata_paged.h"
 using namespace AscendC;
-#include "attn_infra/arch/fused_arch.hpp"
-#include "attn_infra/arch/fused_cross_core_sync.hpp"
-#include "attn_infra/arch/fused_resource.hpp"
-#include "attn_infra/gemm/block/fused_block_mmad.hpp"
-#include "attn_infra/gemm/fused_gemm_dispatch_policy.hpp"
-#include "attn_infra/gemm/fused_gemm_type.hpp"
-#include "attn_infra/fused_gemm_coord.hpp"
-using namespace NpuArch;
 #include "kernel_tiling/kernel_tiling.h"
 #include "attention/fused_infer_attention_score/op_kernel/arch22/fia_public_define.h"
 namespace QuantFlashAttnA8C8 {
@@ -139,7 +131,6 @@ struct QfaHostPlanPolicy : QfaInt8Policy {
 
 #include "attention/common/op_kernel/array.h"
 #include "attention/common/op_kernel/axis.h"
-#include "attention/fused_infer_attention_score/op_kernel/arch22/kernel_common.h"
 #include "../../../common/op_kernel/vector_common.h"
 // The unchanged FIA header expects these names from its including kernel.
 // Supply that context in QFA without altering the FIA implementation.
