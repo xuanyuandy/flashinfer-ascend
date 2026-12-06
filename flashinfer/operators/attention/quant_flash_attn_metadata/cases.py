@@ -17,8 +17,8 @@ def golden(torch, *, dim, heads, kv_heads, q_lengths, kv_lengths, used_q, qscale
     return metadata
 
 
-def sample(torch, torch_npu, *, dim, q_lengths, kv_lengths, heads=1, kv_heads=1,
-           used_q=None, qscale_layout="TND", kv_layout="PA_BBND", mask_mode=0):
+def _sample_c4a4(torch, torch_npu, *, dim, q_lengths, kv_lengths, heads=1, kv_heads=1,
+                 used_q=None, qscale_layout="TND", kv_layout="PA_BBND", mask_mode=0):
     device = torch.device("npu", torch.npu.current_device())
     props = torch.npu.get_device_properties(device.index)
     expected = golden(
@@ -36,9 +36,13 @@ def sample(torch, torch_npu, *, dim, q_lengths, kv_lengths, heads=1, kv_heads=1,
     return (heads, kv_heads, dim), options, expected
 
 
-def comparison_mask(_output_index, reference):
+def comparison_mask(output_index, reference):
     import torch
 
+    if reference.shape[0] == 2:
+        from ._int8_cases import comparison_mask as int8_comparison_mask
+
+        return int8_comparison_mask(output_index, reference)
     sections = int(reference[0, 0])
     aic, aiv = reference[0, 4:6].tolist()
     initialized = 16 * (1 + sections * (aic + aiv))
@@ -72,3 +76,20 @@ CASE_PARAMETERS = (
          kv_lengths=(65536, 65536, 65536, 65536), kv_layout="PA_NZ"),
 )
 TOLERANCES = ((0, 0),)
+
+
+def parameters_for(kernel_id):
+    from flashinfer.runtime.targets import ARCH22_SOCS
+    from . import _int8_cases
+
+    if kernel_id.rsplit("/", 1)[-1] in ARCH22_SOCS:
+        return tuple(dict(case, quant_mode=12) for case in _int8_cases.CASE_PARAMETERS)
+    return CASE_PARAMETERS
+
+
+def sample(torch, torch_npu, *, quant_mode=5, **configuration):
+    if quant_mode == 12:
+        from ._int8_cases import sample as sample_int8
+
+        return sample_int8(torch, torch_npu, **configuration)
+    return _sample_c4a4(torch, torch_npu, **configuration)

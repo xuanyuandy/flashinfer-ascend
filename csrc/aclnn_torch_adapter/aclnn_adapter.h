@@ -179,7 +179,8 @@ inline aclTensor* ConvertType(const StorageView& v) {
     if (!t.defined()) return nullptr;
     const bool int4 = v.kind == StorageKind::Int4 && t.scalar_type() == at::kInt;
     const bool uint64 = v.kind == StorageKind::UInt64 && t.scalar_type() == at::kLong;
-    const bool fp4 = v.kind == StorageKind::Float4E2M1 && t.scalar_type() == at::ScalarType::Float4_e2m1fn_x2;
+    using Float4 = PackedFloat4Scalar<at::ScalarType>;
+    const bool fp4 = v.kind == StorageKind::Float4E2M1 && Float4::available && t.scalar_type() == Float4::value;
     const bool e8m0 = v.kind == StorageKind::Float8E8M0 && t.scalar_type() == at::ScalarType::Float8_e8m0fnu;
     if (!int4 && !uint64 && !fp4 && !e8m0) return ::ConvertType(t);
     auto sizes = t.sizes().vec(), strides = t.strides().vec();
