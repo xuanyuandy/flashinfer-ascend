@@ -1,105 +1,34 @@
 /**
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
+ * SPDX-License-Identifier: CANN-Open-Software-License-2.0
+ *
+ * MixedQuantFlashMla host tiling implementation.
  */
 
-/* MixedQuantFlashMla host tiling translation unit.
- * Parser, checkers, arch35 implementation and public tiling entry are kept
- * together to match the operator's single host compilation unit.
- */
-
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_tiling_info_parser.cpp
- * \brief MixedQuantFlashMla tiling info parser 实现
- */
-
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <functional>
 #include <map>
+#include <memory>
+#include <set>
 #include <string>
+#include <vector>
 
-// ---- inlined from log/log.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * SPDX-License-Identifier: CANN-Open-Software-License-2.0
- *
- * flashinfer op_package codegen does not add CANN include/op_common to the
- * host preprocessor path; forward to the canonical CANN log header.
- */
-#include "op_common/log/log.h"
-// ---- inlined from log/error_code.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * SPDX-License-Identifier: CANN-Open-Software-License-2.0
- *
- * Forward to the canonical CANN error-code header (see log/log.h shim).
- */
+#include <graph/utils/type_utils.h>
+#include <register/op_impl_registry.h>
+#include "exe_graph/runtime/tiling_context.h"
 #include "op_common/log/error_code.h"
-// ---- inlined from err/ops_err.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * SPDX-License-Identifier: CANN-Open-Software-License-2.0
- *
- * Forward to the attention-common ops error shim (codegen include path only
- * covers op_kernel/op_host, not ../common/include).
- */
+#include "op_common/log/log.h"
+#include "register/tilingdata_base.h"
+#include "tiling/platform/platform_ascendc.h"
+#include "tiling/tiling_api.h"
+#include "../op_kernel/arch35/mixed_quant_flash_mla_template_tiling_key.h"
+#include "../op_kernel/arch35/mixed_quant_flash_mla_tiling_data.h"
 #include "../../common/include/err/ops_err.h"
-// ---- inlined from qfmla_tiling_info_parser.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_tiling_info_parser.h
- * \brief MixedQuantFlashMla tiling info parser
- */
-
-
-#include <map>
-#include <string>
-#include "tiling/tiling_api.h"
-
-// ---- inlined from qfmla_tiling_info.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_tiling_info.h
- * \brief MixedQuantFlashMla tiling info 结构定义
- */
-
-#ifndef QFMLA_TILING_INFO_H
-#define QFMLA_TILING_INFO_H
-
-#include <string>
-#include "tiling/tiling_api.h"
+#include "../../common/include/op_host/tiling_templates_registry.h"
 #include "../../common/op_host/fia_tiling_base.h"
+#include "../../common/op_host/fia_tiling_templates_registry.h"
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -241,8 +170,6 @@ struct QfmlaTilingInfo : public TilingInfo {
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-
-#endif // QFMLA_TILING_INFO_H
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -764,46 +691,6 @@ ge::graphStatus QfmlaInfoParser::Parse(QfmlaTilingInfo& qfmlaInfo)
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_base_checker.cpp
- * \brief Base checker implementation for mixed_quant_flash_mla parameters
- */
-
-
-// ---- inlined from checkers/qfmla_base_checker.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_base_checker.h
- * \brief Base checker class for mixed_quant_flash_mla parameters
- */
-
-#ifndef QFMLA_BASE_CHECKER_H
-#define QFMLA_BASE_CHECKER_H
-
-#include <algorithm>
-#include <vector>
-#include <set>
-#include <string>
-#include "tiling/tiling_api.h"
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -853,8 +740,6 @@ public:
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-#endif // QFMLA_BASE_CHECKER_H
-#include <graph/utils/type_utils.h>
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -896,66 +781,6 @@ ge::graphStatus QfmlaBaseChecker::CheckFormatSupport(const gert::CompileTimeTens
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_checker.cpp
- * \brief QfmlaChecker implementation using Composite Pattern
- */
-
-
-// ---- inlined from checkers/qfmla_checker.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_checker.h
- * \brief QfmlaChecker using Composite Pattern - manages all checkers uniformly
- */
-
-#ifndef QFMLA_CHECKER_H
-#define QFMLA_CHECKER_H
-
-#include <memory>
-#include <vector>
-#include <functional>
-#include "tiling/tiling_api.h"
-
-
-// ---- inlined from checkers/qfmla_common_checker.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_common_checker.h
- * \brief Common checker for layout, dtype, shape, axis parameters ( 公共参数组)
- */
-
-#ifndef QFMLA_COMMON_CHECKER_H
-#define QFMLA_COMMON_CHECKER_H
-
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -990,27 +815,6 @@ private:
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-#endif // QFMLA_COMMON_CHECKER_H
-
-// ---- inlined from checkers/qfmla_quant_checker.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_quant_checker.h
- * \brief Checker for quant_mode, q_descale, k_descale ( 全量化参数组)
- */
-
-#ifndef QFMLA_QUANT_CHECKER_H
-#define QFMLA_QUANT_CHECKER_H
-
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -1032,27 +836,6 @@ private:
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-#endif // QFMLA_QUANT_CHECKER_H
-
-// ---- inlined from checkers/qfmla_mask_checker.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_mask_checker.h
- * \brief Checker for mask_mode, attn_mask ( Mask参数组)
- */
-
-#ifndef QFMLA_MASK_CHECKER_H
-#define QFMLA_MASK_CHECKER_H
-
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -1075,27 +858,6 @@ private:
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-#endif // QFMLA_MASK_CHECKER_H
-
-// ---- inlined from checkers/qfmla_seq_len_checker.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_seq_len_checker.h
- * \brief Checker for cu_seqlens_q, seqused_q, max_seqlen_q/kv ( SeqLengths参数组)
- */
-
-#ifndef QFMLA_SEQ_LEN_CHECKER_H
-#define QFMLA_SEQ_LEN_CHECKER_H
-
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -1122,27 +884,6 @@ private:
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-#endif // QFMLA_SEQ_LEN_CHECKER_H
-
-// ---- inlined from checkers/qfmla_paged_attention_checker.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_paged_attention_checker.h
- * \brief Checker for block_table, cache_seqlens, k_cache non-contiguous ( Paged Attention参数组)
- */
-
-#ifndef QFMLA_PAGED_ATTENTION_CHECKER_H
-#define QFMLA_PAGED_ATTENTION_CHECKER_H
-
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -1166,27 +907,6 @@ private:
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-#endif // QFMLA_PAGED_ATTENTION_CHECKER_H
-
-// ---- inlined from checkers/qfmla_softmax_lse_checker.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_softmax_lse_checker.h
- * \brief Checker for return_softmax_lse, softmax_lse ( SoftmaxLSE参数组)
- */
-
-#ifndef QFMLA_SOFTMAX_LSE_CHECKER_H
-#define QFMLA_SOFTMAX_LSE_CHECKER_H
-
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -1202,27 +922,6 @@ public:
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-#endif // QFMLA_SOFTMAX_LSE_CHECKER_H
-
-// ---- inlined from checkers/qfmla_metadata_checker.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_metadata_checker.h
- * \brief Checker for metadata parameter ( 公共参数组 - metadata)
- */
-
-#ifndef QFMLA_METADATA_CHECKER_H
-#define QFMLA_METADATA_CHECKER_H
-
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -1238,7 +937,6 @@ public:
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-#endif // QFMLA_METADATA_CHECKER_H
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -1262,7 +960,6 @@ private:
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-#endif // QFMLA_CHECKER_H
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -1328,22 +1025,6 @@ ge::graphStatus QfmlaChecker::Process(const QfmlaTilingInfo& qfmlaInfo)
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_common_checker.cpp
- * \brief Common checker for layout, dtype, shape, axis parameters ( 公共参数组)
- */
-
-#include <graph/utils/type_utils.h>
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -1620,22 +1301,6 @@ ge::graphStatus CommonChecker::CheckMultiPara(const QfmlaTilingInfo& qfmlaInfo)
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_mask_checker.cpp
- * \brief Checker for mask_mode, attn_mask ( Mask参数组)
- */
-
-#include <graph/utils/type_utils.h>
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -1730,22 +1395,6 @@ ge::graphStatus MaskChecker::CheckMultiPara(const QfmlaTilingInfo& qfmlaInfo)
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_metadata_checker.cpp
- * \brief Checker for metadata parameter ( 公共参数组 - metadata)
- */
-
-#include <graph/utils/type_utils.h>
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -1833,22 +1482,6 @@ ge::graphStatus MetadataChecker::CheckParaExistence(const QfmlaTilingInfo& qfmla
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_paged_attention_checker.cpp
- * \brief Checker for block_table, cache_seqlens, k_cache non-contiguous ( Paged Attention参数组)
- */
-
-#include <graph/utils/type_utils.h>
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -1997,22 +1630,6 @@ ge::graphStatus PagedAttentionChecker::CheckFeature(const QfmlaTilingInfo& qfmla
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_quant_checker.cpp
- * \brief Checker for quant_mode, q_descale, k_descale ( 全量化参数组)
- */
-
-#include <graph/utils/type_utils.h>
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -2092,22 +1709,6 @@ ge::graphStatus QuantChecker::CheckMultiPara(const QfmlaTilingInfo& qfmlaInfo)
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_seq_len_checker.cpp
- * \brief Checker for cu_seqlens_q, seqused_q, max_seqlen_q/kv ( SeqLengths参数组)
- */
-
-#include <graph/utils/type_utils.h>
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -2256,22 +1857,6 @@ ge::graphStatus SeqLenChecker::CheckFeature(const QfmlaTilingInfo& qfmlaInfo)
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file qfmla_softmax_lse_checker.cpp
- * \brief Checker for return_softmax_lse, softmax_lse ( SoftmaxLSE参数组)
- */
-
-#include <graph/utils/type_utils.h>
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -2340,64 +1925,12 @@ ge::graphStatus SoftmaxLSEChecker::CheckMultiPara(const QfmlaTilingInfo& qfmlaIn
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
 /**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-/*!
- * \file mixed_quant_flash_mla_tiling_a16c4_arch35.cpp
- * \brief MixedQuantFlashMla arch35 tiling implementation (MLA_A16C4_MXFP4_PERBLOCK32)
- *        与 FP8 路径的差别: S2Inner=128(BF16 KV L1 预算), QuantMode=2, KvLayout=COMBINE_C4,
- *        无 q/k descale, combineC4Params 下发行布局。workspace/FD 预留公式与 FP8 一致。
- */
-
-
-// ---- inlined from arch35/mixed_quant_flash_mla_tiling_a16c4_arch35.h ----
 /**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
  * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
  */
-
-/*!
- * \file mixed_quant_flash_mla_tiling_a16c4_arch35.h
- * \brief MixedQuantFlashMla arch35 tiling implementation (MLA_A16C4_MXFP4_PERBLOCK32)
- *        Q BF16 + KV COMBINE_C4(MXFP4 per-block32), dequant-to-BF16, S2Inner=128。
- */
-#ifndef MIXED_QUANT_FLASH_MLA_TILING_IMPL_A16C4_H_
-#define MIXED_QUANT_FLASH_MLA_TILING_IMPL_A16C4_H_
-
-#include "register/tilingdata_base.h"
-#include "exe_graph/runtime/tiling_context.h"
-
-// ---- inlined from mixed_quant_flash_mla_tiling_common.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file mixed_quant_flash_mla_tiling_common.h
- * \brief MixedQuantFlashMla编译期信息结构体，由TilingParse阶段填充并缓存
- */
-
-
-#include <cstdint>
-#include "tiling/platform/platform_ascendc.h"
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -2436,9 +1969,6 @@ struct QfmlaPlatFormInfo {
 };
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-#include "tiling/tiling_api.h"
-#include "../op_kernel/arch35/mixed_quant_flash_mla_tiling_data.h"
-#include "../op_kernel/arch35/mixed_quant_flash_mla_template_tiling_key.h"
 
 namespace optiling {
 namespace mixed_quant_flash_mla {
@@ -2486,10 +2016,6 @@ private:
 
 } // namespace mixed_quant_flash_mla
 } // namespace optiling
-#endif // MIXED_QUANT_FLASH_MLA_TILING_IMPL_A16C4_H_#include <vector>
-#include <algorithm>
-#include <graph/utils/type_utils.h>
-#include "../../common/op_host/fia_tiling_templates_registry.h"
 
 using namespace ge;
 using namespace AscendC;
@@ -2756,56 +2282,6 @@ using mixed_quant_flash_mla::MixedQuantFlashMlaTilingA16C4Impl;
 REGISTER_TILING_TEMPLATE_FIA(FiMixedQuantFlashMla, MixedQuantFlashMlaTilingA16C4Impl,
                              std::vector<int32_t>({static_cast<int32_t>(NpuArch::DAV_3510)}), 202);
 } // namespace optiling
-// ---- public tiling entry ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file mixed_quant_flash_mla_tiling.cpp
- * \brief MixedQuantFlashMla Tiling主入口
- */
-
-#include <cmath>
-#include <register/op_impl_registry.h>
-
-// ---- inlined from op_host/tiling_templates_registry.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * SPDX-License-Identifier: CANN-Open-Software-License-2.0
- *
- * Forward to the attention-common tiling templates registry (codegen include
- * path only covers op_kernel/op_host, not ../common/include).
- */
-#include "../../common/include/op_host/tiling_templates_registry.h"
-// ---- inlined from mixed_quant_flash_mla_tiling.h ----
-/**
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
- * CANN Open Software License Agreement Version 2.0 (the "License").
- * Please refer to the License for details. You may not use this file except in compliance with the License.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
- * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
- * See LICENSE in the root of the software repository for the full text of the License.
- */
-
-/*!
- * \file mixed_quant_flash_mla_tiling.h
- * \brief MixedQuantFlashMla Tiling
- */
-
-#ifndef MIXED_QUANT_FLASH_MLA_TILING_H_
-#define MIXED_QUANT_FLASH_MLA_TILING_H_
-
-#include <cstdint>
-#include <register/op_impl_registry.h>
-#include "../op_kernel/arch35/mixed_quant_flash_mla_tiling_data.h"
 
 namespace optiling {
 
@@ -2813,9 +2289,6 @@ ASCENDC_EXTERN_C ge::graphStatus TilingMixedQuantFlashMla(gert::TilingContext* c
 ASCENDC_EXTERN_C ge::graphStatus TilingPrepareForMixedQuantFlashMla(gert::TilingParseContext* context);
 
 } // namespace optiling
-
-#endif // MIXED_QUANT_FLASH_MLA_TILING_H_
-#include "../../common/op_host/fia_tiling_templates_registry.h"
 
 using namespace ge;
 using namespace AscendC;

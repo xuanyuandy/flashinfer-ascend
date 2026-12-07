@@ -19,8 +19,7 @@
 
 #include "register/op_def_registry.h"
 
-// Single host translation unit: the parser/checker/tiling implementations are
-// inlined in mixed_quant_flash_mla_tiling.cpp; infershape is kept separate.
+// The operator host implementation is compiled as a single unit.
 #include "mixed_quant_flash_mla_tiling.cpp"
 #include "mixed_quant_flash_mla_infershape.cpp"
 
