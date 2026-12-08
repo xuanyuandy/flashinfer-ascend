@@ -118,6 +118,8 @@ def execute(name, arguments):
         operator.validate_values(arguments)
     outputs = tensors[-len(invocation.outputs):]
     if arguments.get("out") is None:
+        if get_global_registry().get(kid).allocates_outputs:
+            return runner(*invocation.inputs, *((None,) * len(outputs)), **invocation.attributes)
         outputs = tuple(allocate_output(s) for s in invocation.outputs)
         tensors = invocation.inputs + outputs
     runner(*tensors, **invocation.attributes)

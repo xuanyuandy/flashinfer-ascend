@@ -64,14 +64,14 @@ class _LauncherBuild:
 
         compiler = shutil.which("c++")
         if compiler is None:
-            raise RuntimeError("Building the CATLASS DSL launcher requires a C++17 compiler")
+            raise RuntimeError("Building the CATLASS DSL launcher requires a C++20 compiler")
         source = build_directory / "launcher.cpp"
         source.write_bytes(self.source)
         npu = Path(torch_npu.__file__).resolve().parent
         includes = [*include_paths(), npu / "include", self.cann / "include", sysconfig.get_path("include")]
         libraries = [*library_paths(), npu / "lib", self.cann / "lib64"]
         command = [
-            compiler, "-std=c++17", "-O2", "-g0", "-fPIC", "-fvisibility=hidden", "-shared",
+            compiler, "-std=c++20", "-O2", "-g0", "-fPIC", "-fvisibility=hidden", "-shared",
             f"-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}",
             str(source), "-o", str(build_directory / spec.output_path),
             *(f"-I{path}" for path in includes), *(f"-L{path}" for path in libraries),
