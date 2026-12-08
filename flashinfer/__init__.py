@@ -25,6 +25,7 @@ from .fused_moe import (
     fp8_block_scale_moe,
     fp8_per_tensor_scale_moe,
     fused_moe,
+    npu_scatter_add,
     reorder_rows_for_gated_act_gemm,
 )
 from .jit import build_cache_key, toolchain_fingerprint
@@ -99,6 +100,7 @@ __all__ = [
     "RoutingMethodType",
     "reorder_rows_for_gated_act_gemm",
     "fused_moe",
+    "npu_scatter_add",
     "fp8_per_tensor_scale_moe",
     "fp8_block_scale_moe",
     "merge_state",

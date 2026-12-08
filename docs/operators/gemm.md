@@ -62,6 +62,12 @@ arch22 提供两个按 expert 整理 token 的公共接口，输入和输出均�
 - `flashinfer.histgram(input, num_expert)` 接收非空 INT32 向量，ID 取值为 `[0, num_expert)`，返回长度为 `num_expert` 的 INT32 计数。没有 token 的 expert 返回 0。
 - `flashinfer.merge_chunk2(input1_chunk1, input1_chunk2, input2_chunk1, input2_chunk2, group_list_chunk1, group_list_chunk2)` 返回两路数据和逐 expert 相加的 INT32 计数。两张 group list 分别记录各 expert 在该 chunk 的行数，各表之和须等于对应 chunk 的总行数，允许某个 expert 的计数为 0。每个 expert 内先放 chunk 1，再放 chunk 2。两路 hidden 可不同，均须按 16 对齐且至多 90112。当前设备包支持两个非空 chunk、1 至 1024 个 expert，以及 FP16 或 BF16 数据。
 
+### 带缩放的 MoE token 聚合
+
+- `flashinfer.npu_scatter_add(x, y, indices, sort_idx, s=None, valid_token_num=None, *, use_high_precision=False)` 将 `x[N,H]` 的行累加到已有的 `y[D,H]`，返回同一个 `y`。可选的 `s[N]` 对源行缩放。高精度模式省略乘积在加法前的一次低精度舍入。传入 `valid_token_num=[k]` 时仅使用 `sort_idx[:k]`。排序向量须是源行排列，选中行的目标索引须按非降序排列、落在 `[0,D)`。
+- `flashinfer.npu_scatter_add_bwd(y_grad, x, s, indices)` 返回 `x_grad[N,H]` 和 `s_grad[N]`。按 `indices` 取出目标梯度后，分别与逐行 scale 相乘、与源行做点积。可传 `out=(x_grad, s_grad)`。
+- 全部张量为同一 NPU 上的连续 ND。数据与 scale 使用相同的 FP16 或 BF16，索引与有效计数使用 INT32。维度为正，源和目标矩阵各自的元素数须能以 INT32 表示。前向支持 `H <= 10224`，反向支持 `H <= 7664`。
+
 `fused_moe`、`fp8_per_tensor_scale_moe`、`fp8_block_scale_moe` 使用已有 CANN 原语组合与受限外部接入。它们不提供上游全部 backend、激活、量化方式和 moe_ep API。
 
 CANN MoE 与其他通用实现统一以 `Ascend910C` 声明 A3，硬件名 `Ascend910_93xx` 归一为该值。GMM 的 B/C 变体共享源码与 runner，910B wheel 收集各自产物；A3 真机数值未验证。Matmul/FP8 等现有 A5 限定域不因共包而扩大，按 [矩阵](../backends/overview.md) 判断。

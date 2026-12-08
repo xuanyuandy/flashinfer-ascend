@@ -87,7 +87,10 @@ def is_void_mutation(operator, cases):
 def run_void_mutation(torch, call, cases, args, options, expected):
     tensors = tuple(value for value in (*args, *options.values()) if isinstance(value, torch.Tensor))
     pointers = tuple(tensor.data_ptr() for tensor in tensors)
-    assert call(*args, **options) is None, "void mutation operator must return None"
+    result = call(*args, **options)
+    index = getattr(cases, "MUTATED_RETURN_INDEX", None)
+    expected_return = None if index is None else args[index]
+    assert result is expected_return, "public mutation operator returned the wrong object"
     assert pointers == tuple(tensor.data_ptr() for tensor in tensors), "input storage changed"
     return [float(error) for error in cases.verify_mutation(torch, args, expected)]
 
