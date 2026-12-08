@@ -13,23 +13,39 @@ _SHAPES = (
 )
 _OP = "attention.glm_image2_mla_prolog"
 
-KERNELS = tuple(
+def _capability(soc):
+    return CapabilitySpec(
+        op=_OP,
+        dtypes=("bfloat16", "float32", "none"),
+        dtype_signatures=(_NORMALIZED_DTYPES, _RAW_DTYPES),
+        soc_models=(soc,),
+        shape_ranges=tuple(ShapeRange("T", index, 0, 1, 16384) for index in (0, 6, 7, 12)),
+        specializations=(("tensor_contract", ("supported",)),),
+    )
+
+
+_SIGNATURE = InputSignature(
+    _OP, dtypes=_RAW_DTYPES, shapes=_SHAPES, physical_layouts=("ND",) * len(_SHAPES),
+    specializations=(("tensor_contract", "supported"),),
+)
+
+ARCH22_KERNELS = tuple(
     ReviewedKernel(
         "ascendc/attention/glm_image2_mla_prolog/catlass/" + soc,
-        CapabilitySpec(
-            op=_OP,
-            dtypes=("bfloat16", "float32", "none"),
-            dtype_signatures=(_NORMALIZED_DTYPES, _RAW_DTYPES),
-            soc_models=(soc,),
-            shape_ranges=tuple(ShapeRange("T", index, 0, 1, 16384) for index in (0, 6, 7, 12)),
-            specializations=(("tensor_contract", ("supported",)),),
-        ),
+        _capability(soc),
         backend="ascendc",
         native_recipe=("glm_image2_mla_prolog", "catlass"),
-        smoke_signature=InputSignature(
-            _OP, dtypes=_RAW_DTYPES, shapes=_SHAPES, physical_layouts=("ND",) * len(_SHAPES),
-            specializations=(("tensor_contract", "supported"),),
-        ),
+        smoke_signature=_SIGNATURE,
     )
     for soc in ("Ascend910B", "Ascend910C")
 )
+
+A5_KERNEL = ReviewedKernel(
+    "catlass_dsl/attention/glm_image2_mla_prolog/Ascend950",
+    _capability("Ascend950"),
+    backend="catlass_dsl",
+    source=("catlass_dsl", "Ascend950"),
+    smoke_signature=_SIGNATURE,
+)
+
+KERNELS = (*ARCH22_KERNELS, A5_KERNEL)

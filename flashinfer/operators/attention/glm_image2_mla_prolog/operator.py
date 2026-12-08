@@ -57,6 +57,20 @@ def shape_contract(shapes, dtypes):
     return None
 
 
+def nd_admission(signature):
+    if len(signature.shapes) != len(INPUT_NAMES) + len(OUTPUT_NAMES):
+        return ("GLM-Image-2 MLA Prolog requires its complete Tensor signature",)
+    reason = shape_contract(signature.shapes, signature.dtypes)
+    if reason:
+        return (reason,)
+    if (len(signature.physical_layouts) != len(signature.dtypes)
+            or "0" in dict(signature.specializations).get("tensor_contiguity", "")
+            or any(dtype != "none" and layout != "ND"
+                   for dtype, layout in zip(signature.dtypes, signature.physical_layouts))):
+        return ("GLM-Image-2 MLA Prolog requires contiguous ND Tensors",)
+    return ()
+
+
 def _check_output_storage(out, *, physical):
     import torch
 

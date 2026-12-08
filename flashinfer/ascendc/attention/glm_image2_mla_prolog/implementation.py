@@ -3,7 +3,7 @@
 from flashinfer.ascendc.definition import AscendCImplementation, BuildConfig, NativeBinding
 from flashinfer.jit.recipe import BuildDependency, CATLASS_REVISION, ShapeConstraint, TensorParameter
 from flashinfer.operators.attention.glm_image2_mla_prolog.operator import (
-    DTYPE_SIGNATURES, MAX_TOKENS, OPERATOR, shape_contract,
+    DTYPE_SIGNATURES, MAX_TOKENS, OPERATOR, nd_admission,
 )
 from flashinfer.operators.author_api import Support
 from flashinfer.runtime import ShapeRange
@@ -15,17 +15,7 @@ from .runner import make_runner
 def _admit(_recipe, signature):
     # Public routing sees the whole prolog. Its runner launches the private
     # three-Tensor projection ABI through the verified package adapter.
-    if len(signature.shapes) != 15:
-        return ("GLM-Image-2 MLA Prolog requires its complete Tensor signature",)
-    reason = shape_contract(signature.shapes, signature.dtypes)
-    if reason:
-        return (reason,)
-    if (len(signature.physical_layouts) != len(signature.dtypes)
-            or "0" in dict(signature.specializations).get("tensor_contiguity", "")
-            or any(dtype != "none" and layout != "ND"
-                   for dtype, layout in zip(signature.dtypes, signature.physical_layouts))):
-        return ("GLM-Image-2 MLA Prolog requires contiguous ND Tensors",)
-    return ()
+    return nd_admission(signature)
 
 
 IMPLEMENTATIONS = AscendCImplementation.for_targets(

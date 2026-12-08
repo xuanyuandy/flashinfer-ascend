@@ -13,6 +13,7 @@ from threading import Lock
 
 _MODULE = "_flashinfer_catlass_dsl_launcher"
 _SOURCE = "csrc/catlass_dsl/launcher.cpp"
+_ACL_SOURCE = "csrc/catlass_dsl/launch_acl.cpp"
 _launcher_lock = Lock()
 
 
@@ -24,6 +25,7 @@ class _LauncherBuild:
 
         root = source_root() or (data_root() / "build")
         self.source = (root / _SOURCE).read_bytes()
+        self.acl_source = (root / _ACL_SOURCE).read_bytes()
         cann_root = os.environ.get("ASCEND_HOME_PATH")
         if not cann_root:
             raise RuntimeError("CATLASS DSL launcher requires ASCEND_HOME_PATH from CANN set_env.sh")
@@ -50,7 +52,10 @@ class _LauncherBuild:
                 "cann": runtime_identity()["cann"],
             }),
             specialization_fingerprint=source.digest,
-            input_fingerprints=(("build_driver", hashlib.sha256(Path(__file__).read_bytes()).hexdigest()),),
+            input_fingerprints=(
+                ("build_driver", hashlib.sha256(Path(__file__).read_bytes()).hexdigest()),
+                ("acl_source", hashlib.sha256(self.acl_source).hexdigest()),
+            ),
             kernel_id="catlass_dsl/host_launcher",
             source=source,
             output_path=_MODULE + ".so",
@@ -67,13 +72,15 @@ class _LauncherBuild:
             raise RuntimeError("Building the CATLASS DSL launcher requires a C++17 compiler")
         source = build_directory / "launcher.cpp"
         source.write_bytes(self.source)
+        acl_source = build_directory / "launch_acl.cpp"
+        acl_source.write_bytes(self.acl_source)
         npu = Path(torch_npu.__file__).resolve().parent
         includes = [*include_paths(), npu / "include", self.cann / "include", sysconfig.get_path("include")]
         libraries = [*library_paths(), npu / "lib", self.cann / "lib64"]
         command = [
             compiler, "-std=c++17", "-O2", "-g0", "-fPIC", "-fvisibility=hidden", "-shared",
             f"-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}",
-            str(source), "-o", str(build_directory / spec.output_path),
+            str(source), str(acl_source), "-o", str(build_directory / spec.output_path),
             *(f"-I{path}" for path in includes), *(f"-L{path}" for path in libraries),
             "-ltorch_python", "-ltorch", "-ltorch_cpu", "-lc10", "-ltorch_npu", "-lascendcl",
         ]

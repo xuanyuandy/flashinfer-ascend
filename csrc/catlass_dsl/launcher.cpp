@@ -1,15 +1,18 @@
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include <acl/acl_rt.h>
 #include <pybind11/stl.h>
 #include <torch/csrc/utils/pybind.h>
 
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "torch_npu/csrc/framework/OpCommand.h"
+
+int launch_catlass_dsl(std::uintptr_t function, std::uint32_t blocks, void* stream,
+                       void* payload, std::size_t payload_size);
 
 namespace {
 
@@ -30,9 +33,7 @@ void launch(const std::string& name, std::uintptr_t function, std::uint32_t bloc
     const auto raw_stream = stream.stream(false);
     auto submit = [function, blocks, raw_stream, payload = std::move(payload),
                    tensors = std::move(tensors)]() mutable -> int {
-        return aclrtLaunchKernelWithHostArgs(reinterpret_cast<aclrtFuncHandle>(function), blocks,
-                                             raw_stream, nullptr, payload.data(), payload.size(),
-                                             nullptr, 0);
+        return launch_catlass_dsl(function, blocks, raw_stream, payload.data(), payload.size());
     };
     at_npu::native::OpCommand::RunOpApiV2(name, submit);
 }

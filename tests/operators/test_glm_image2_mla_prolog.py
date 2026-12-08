@@ -7,9 +7,9 @@ import pytest
 import flashinfer
 from flashinfer.operators.attention.glm_image2_mla_prolog.cases import TOLERANCES, cpu_inputs, golden, verify_effect
 from flashinfer.runtime import (
-    DispatchError, GraphCapability, HardwareSignature, current_hardware, dispatch, get_global_registry,
+    CompileMode, DispatchError, GraphCapability, HardwareSignature, current_hardware, dispatch, get_global_registry,
 )
-from tests.inventory.glm_image2_mla_prolog import KERNELS
+from tests.inventory.glm_image2_mla_prolog import A5_KERNEL, ARCH22_KERNELS
 
 
 FULL_HEAD_COUNT = 20
@@ -17,7 +17,7 @@ LOCAL_HEAD_COUNTS = (1, 2, 4, 5, 10, FULL_HEAD_COUNT)
 TP_CASES = ((1, 91, True, 64), (257, 0, False, 32))
 
 
-@pytest.mark.parametrize("reviewed", KERNELS, ids=lambda kernel: kernel.kernel_id.rsplit("/", 1)[1])
+@pytest.mark.parametrize("reviewed", ARCH22_KERNELS, ids=lambda kernel: kernel.kernel_id.rsplit("/", 1)[1])
 def test_arch22_routes_match_reviewed_contract(reviewed):
     signature = reviewed.smoke_signature
     soc, = reviewed.capability.soc_models
@@ -37,6 +37,45 @@ def test_arch22_routes_match_reviewed_contract(reviewed):
             dispatch(rejected, hardware, backend="ascendc")
     with pytest.raises(DispatchError):
         dispatch(signature, HardwareSignature("Ascend950", 32), backend="ascendc")
+
+
+@pytest.mark.parametrize("raw", [False, True], ids=["prenorm", "raw"])
+def test_a5_routes_match_reviewed_contract(monkeypatch, raw):
+    monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
+    monkeypatch.setenv("FLASHINFER_NPU_TUNING_DB", "")
+    signature = A5_KERNEL.smoke_signature
+    if not raw:
+        signature = replace(
+            signature,
+            dtypes=(*signature.dtypes[:10], "none", "none", *signature.dtypes[12:]),
+            shapes=(*signature.shapes[:10], (), (), *signature.shapes[12:]),
+            physical_layouts=(*signature.physical_layouts[:10], "", "", *signature.physical_layouts[12:]),
+        )
+    hardware = HardwareSignature("Ascend950", 32)
+    assert dispatch(signature, hardware, backend="auto").kernel_id == A5_KERNEL.kernel_id
+    assert dispatch(signature, hardware, backend="catlass_dsl").kernel_id == A5_KERNEL.kernel_id
+    assert dispatch(signature, hardware, kernel_id=A5_KERNEL.kernel_id).kernel_id == A5_KERNEL.kernel_id
+    descriptor = get_global_registry().get(A5_KERNEL.kernel_id)
+    assert descriptor.compile_mode == CompileMode.JIT
+    assert descriptor.graph_capability == GraphCapability.NOT_CAPTURABLE
+
+    shapes = (*signature.shapes[:3], (5120, 512), *signature.shapes[4:])
+    with pytest.raises(DispatchError, match="weight_kv_b"):
+        dispatch(replace(signature, shapes=shapes), hardware, backend="catlass_dsl")
+    for rejected in (
+        replace(signature, dtypes=("float32", *signature.dtypes[1:])),
+        replace(signature, physical_layouts=("NZ", *signature.physical_layouts[1:])),
+        replace(signature, physical_layouts=()),
+        replace(signature, specializations=(*signature.specializations, ("tensor_contiguity", "0" + "1" * 14))),
+    ):
+        with pytest.raises(DispatchError):
+            dispatch(rejected, hardware, backend="catlass_dsl")
+    for soc in ("Ascend910B", "Ascend910C"):
+        with pytest.raises(DispatchError):
+            dispatch(signature, HardwareSignature(soc, 20), backend="catlass_dsl")
+    monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "1")
+    with pytest.raises(DispatchError, match="FLASHINFER_NPU_JIT_DISABLE"):
+        dispatch(signature, hardware, backend="catlass_dsl")
 
 
 def _fake_inputs(torch, heads, prefix, rope_cols):
@@ -133,6 +172,45 @@ def test_reference_uses_even_rope_columns_and_exact_prefix():
 
 
 @pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize("heads", LOCAL_HEAD_COUNTS)
+@pytest.mark.parametrize("tokens,prefix,raw,rope_cols", TP_CASES, ids=["decode", "prefill"])
+def test_a5_local_heads_match_cpu_reference(npu_runtime, monkeypatch, heads, tokens, prefix, raw, rope_cols):
+    torch, torch_npu = npu_runtime
+    monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
+    monkeypatch.setenv("FLASHINFER_NPU_TUNING_DB", "")
+    args, options = cpu_inputs(torch, tokens=tokens, prefix=prefix, raw=raw, rope_cols=rope_cols, heads=heads)
+    if raw:
+        options.update(eps_input=0.125, eps_q=0.0625, eps_kv=0.25)
+    if rope_cols == 64:
+        args[6][:, 1::2] = 17
+        args[7][:, 1::2] = -19
+    expected = golden(*args, **options)
+    device = torch.device("npu", torch.npu.current_device())
+    main = torch.npu.current_stream(device)
+    side = torch.npu.Stream(device=device)
+    call = flashinfer.attention.glm_image2_mla_prolog
+
+    def to_nd(tensor):
+        return torch_npu.npu_format_cast(tensor.to(device), 2)
+
+    with torch.npu.stream(side), torch.inference_mode():
+        inputs = tuple(map(to_nd, args))
+        kwargs = {key: to_nd(value) if isinstance(value, torch.Tensor) else value for key, value in options.items()}
+        buffers = tuple(to_nd(torch.full_like(value, float("nan"))) for value in expected) if raw else None
+        outputs = call(*inputs, out=buffers, backend="catlass_dsl" if raw else "auto", **kwargs)
+        if buffers is not None:
+            assert all(actual is buffer for actual, buffer in zip(outputs, buffers))
+        assert all(torch_npu.get_npu_format(out) == 2 and out.is_contiguous() for out in outputs)
+    main.wait_stream(side)
+
+    outputs = tuple(output.cpu() for output in outputs)
+    verify_effect(torch, call, args, options, outputs)
+    for output, reference, (atol, rtol) in zip(outputs, expected, TOLERANCES):
+        torch.testing.assert_close(output, reference, atol=atol, rtol=rtol)
+
+
+@pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend910B")
 @pytest.mark.parametrize("tokens", [83, 89, 91, 94, 97])
 def test_kv_a_follows_native_reduction_order(npu_runtime, aot_runtime, tokens):
@@ -215,7 +293,7 @@ def exercise_tp_ranks(torch, torch_npu, rank_devices, *, tokens, prefix, raw, ro
     heads = FULL_HEAD_COUNT // len(rank_devices)
     full = run_rank(inputs, rank_devices[0], preallocate=False)
     soc = current_hardware().soc_model
-    reviewed = next(kernel for kernel in KERNELS if soc in kernel.capability.soc_models)
+    reviewed = next(kernel for kernel in ARCH22_KERNELS if soc in kernel.capability.soc_models)
     runner = get_global_registry().get(reviewed.kernel_id).runner.resolve()
     assert runner.kv_epilogue is not None, "TP head checks require the fused KV-B companion AOT"
 
