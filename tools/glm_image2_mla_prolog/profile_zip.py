@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 from statistics import mean, median
+from time import perf_counter_ns
 from types import ModuleType
 from zipfile import ZipFile
 
@@ -43,32 +44,40 @@ def benchmark(calls, trials):
         end.record()
     torch.npu.synchronize()
     samples = {name: [] for name in calls}
+    wall = {name: [] for name in calls}
     for index in range(trials):
         for name in (calls if index % 2 == 0 else reversed(calls)):
             start, end = events[name]
+            wall_start = perf_counter_ns()
             start.record()
             calls[name]()
             end.record()
             torch.npu.synchronize()
+            wall[name].append((perf_counter_ns() - wall_start) / 1000)
             samples[name].append(1000 * start.elapsed_time(end))
-    return {name: {"p50_us": median(times), "samples_us": times} for name, times in samples.items()}
+    return {
+        name: {"p50_us": median(times), "samples_us": times,
+               "wall_p50_us": median(wall[name]), "wall_samples_us": wall[name]}
+        for name, times in samples.items()
+    }
 
 
 def profile(call, directory):
     import torch_npu.profiler as profiler
 
     directory.mkdir(parents=True, exist_ok=False)
+    for _ in range(5):
+        call()
+    torch.npu.synchronize()
     with profiler.profile(
         activities=(profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU),
-        schedule=profiler.schedule(wait=0, warmup=5, active=5, repeat=1),
         experimental_config=profiler._ExperimentalConfig(
             profiler_level=profiler.ProfilerLevel.Level1, aic_metrics=profiler.AiCMetrics.PipeUtilization),
         on_trace_ready=profiler.tensorboard_trace_handler(str(directory)),
-    ) as trace:
-        for _ in range(10):
+    ):
+        for _ in range(5):
             call()
             torch.npu.synchronize()
-            trace.step()
     path, = directory.rglob("kernel_details.csv")
     with path.open(newline="") as stream:
         rows = sorted(csv.DictReader(stream), key=lambda row: Decimal(row["Start Time(us)"]))
@@ -98,12 +107,15 @@ def profile(call, directory):
 
 def main():
     from flashinfer.attention import glm_image2_mla_prolog
-    from flashinfer.runtime import current_hardware
+    from flashinfer.runtime import current_hardware, get_global_registry
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", default=DEFAULT_ARCHIVE, type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--trials", default=41, type=int)
+    parser.add_argument("--stage", choices=("prefill", "decode", "both"), default="both")
+    parser.add_argument("--device", default=0, type=int)
+    parser.add_argument("--timing-only", action="store_true", help="Skip collection of separate device traces")
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("--trials must be positive")
@@ -111,17 +123,24 @@ def main():
     import torch_npu
 
     torch.set_num_threads(2)
-    torch.npu.set_device(0)
+    torch.npu.set_device(args.device)
     golden, digest = original_golden(args.archive)
     cpu_weights = golden.random_weights()
-    device = torch.device("npu:0")
+    device = torch.device("npu", args.device)
     weights = _npu_weights(cpu_weights, device)
-    descriptor = _descriptor(current_hardware().soc_model, None)
+    soc = current_hardware().soc_model
+    descriptor = (
+        get_global_registry().get("catlass_dsl/attention/glm_image2_mla_prolog/Ascend950")
+        if soc == "Ascend950" else _descriptor(soc, None)
+    )
     result = dict(archive=str(args.archive), golden_sha256=digest, seed=317, torch=torch.__version__,
-                  torch_npu=torch_npu.__version__, device=torch.npu.get_device_name(0),
-                  kernel_id=descriptor.kernel_id, cases={})
+                  torch_npu=torch_npu.__version__, device=torch.npu.get_device_name(args.device),
+                  kernel_id=descriptor.kernel_id, trials=args.trials, warmup=8,
+                  scope="Complete public calls with fresh Q/K/V, weights and inputs resident on NPU",
+                  cases={})
     with torch.inference_mode():
-        for stage in ("prefill", "decode"):
+        stages = ("prefill", "decode") if args.stage == "both" else (args.stage,)
+        for stage in stages:
             sample, _ = read_capture(args.archive, stage)
             expected, = golden.prolog(sample, cpu_weights)
             operands = _npu_inputs(sample, weights, device)
@@ -131,25 +150,40 @@ def main():
             calls = dict(golden=lambda: golden.prolog(data, weights)[0],
                          fused=lambda: glm_image2_mla_prolog(*operands[:10], residual=residual,
                                                             gamma_input=operands[11], eps_input=sample["eps"],
-                                                            backend="ascendc", kernel_id=descriptor.kernel_id))
+                                                            backend=descriptor.backend.value,
+                                                            kernel_id=descriptor.kernel_id))
             accuracy = {name: validate(tuple(t.cpu() for t in call()), expected, sample["cache"])
                         for name, call in calls.items()}
             if not all(m["passed"] for values in accuracy.values() for m in values.values()):
                 raise RuntimeError(f"{stage} precision failed: {accuracy}")
-            provenance = descriptor.runner.provenance
-            result["artifact"] = dict(source=provenance.source, spec=provenance.spec_fingerprint)
+            if descriptor.backend.value == "ascendc":
+                provenance = descriptor.runner.provenance
+                result["artifact"] = dict(source=provenance.source, spec=provenance.spec_fingerprint)
+            else:
+                result["artifact"] = dict(source=descriptor.source.locator, sha256=descriptor.source.digest)
+
             timing = benchmark(calls, args.trials)
-            traces = {name: profile(call, args.output / stage / name) for name, call in calls.items()}
-            engines = traces["golden"]["engine_us"]
-            cube = engines.get("AI_CORE", 0) + engines.get("MIX_AIC", 0)
-            vector = engines.get("AI_VECTOR_CORE", 0) + engines.get("MIX_AIV", 0)
-            if not cube or not vector:
-                raise RuntimeError(f"{stage} benchmark did not record both Cube and Vector kernels")
-            target = cube + vector / 2
-            result["cases"][stage] = dict(accuracy=accuracy, timing=timing, profile=traces, target_us=target)
-            (args.output / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
-            print(stage, "device_us", traces["fused"]["task_sum_us"], "target_us", target,
-                  "public_stream_p50_us", timing["fused"]["p50_us"], flush=True)
+            speedup = {key: timing["golden"][key] / timing["fused"][key]
+                       for key in ("p50_us", "wall_p50_us")}
+            case = result["cases"][stage] = dict(
+                tokens=len(hidden), prefix=len(pk), heads=20,
+                accuracy=accuracy, timing=timing, speedup=speedup,
+            )
+            summary = args.output / "summary.json"
+            summary.write_text(json.dumps(result, indent=2) + "\n")
+            if not args.timing_only:
+                traces = {name: profile(call, args.output / stage / name) for name, call in calls.items()}
+                case["profile"] = traces
+                if descriptor.backend.value == "ascendc":
+                    engines = traces["golden"]["engine_us"]
+                    cube = engines.get("AI_CORE", 0) + engines.get("MIX_AIC", 0)
+                    vector = engines.get("AI_VECTOR_CORE", 0) + engines.get("MIX_AIV", 0)
+                    if not cube or not vector:
+                        raise RuntimeError(f"{stage} benchmark did not record both Cube and Vector kernels")
+                    case["target_us"] = cube + vector / 2
+                summary.write_text(json.dumps(result, indent=2) + "\n")
+            print(stage, "public_stream_p50_us", timing["fused"]["p50_us"],
+                  "stream_speedup", speedup["p50_us"], flush=True)
 
 
 if __name__ == "__main__":

@@ -98,3 +98,36 @@ RoPE 输入。每组都对拍独立 CPU golden 和同输入的 H=20 算子输出
 rank 指定一张卡，例如 `python -B -m tests.operators.run_mla_prolog_tp --devices 0 1`。
 本次范围为算子的 TP 切分精度，模型端通信、模型性能及 Ascend910C 实机运行待验证。
 [对拍用例](../../tests/operators/test_glm_image2_mla_prolog.py) · [实卡验证入口](../../tests/operators/run_mla_prolog_tp.py)
+
+## Ascend950 原始小算子对照
+
+在同一张 Ascend950PR_9579 上，用迁移包的两个 AR 捕获、固定种子 317 的 BF16 权重，
+对比 ZIP 内的 `golden.py::prolog` 在 NPU 上的小算子拼接与公开 A5 CATLASS DSL 入口。
+两个后端均通过 CPU golden 校验，decode 的历史 K/V 逐位保留。
+输入和权重预先驻留 NPU，每次调用返回新 Q/K/V。排除首次 JIT，每个形状先预热 8 轮，
+再交替测 101 对。单独用 5 次完整调用的 Level1 trace 统计设备任务耗时和。
+
+| 捕获 | Stream P50 小算子 → A5 | 同步墙钟 P50 小算子 → A5 | 设备任务耗时和小算子 → A5 | 每次设备任务数 |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill，T=91 / P=0 / H=20 | 510.30 → 1203.44 µs | 563.63 → 1266.97 µs | 190.17 → 66.01 µs | 62 → 7 |
+| Decode，T=1 / P=91 / H=20 | 454.53 → 1177.78 µs | 514.88 → 1250.38 µs | 123.50 → 36.20 µs | 61 → 7 |
+
+设备任务耗时和分别下降 65.3% 和 70.7%。公开调用的 Stream P50 分别增至小算子的
+2.36 倍和 2.59 倍。这两个短序列形状的端到端延迟仍有回退。设备任务耗时和包含各
+kernel 的执行时间，Stream P50 还覆盖设备流等待提交的间隙。
+
+
+另在 decode 上对 host 调用单独插桩，发现单次调用累计 `from_dlpack` P50 约 505 µs。
+预分配 Q/K/V 后，host 调用 P50 由 1148 µs 变为 1135 µs。记录的是插桩计时，
+仅用于定位开销。
+
+在加载 CANN 并安装仓库 `catlass-dsl` extra 的 A5 环境中，逐形状运行原始对照脚本。
+结果目录会保存精度、原始计时样本、逐任务耗时和 trace。
+
+```bash
+for stage in prefill decode; do
+  FLASHINFER_NPU_JIT_DISABLE=0 python -B -m tools.glm_image2_mla_prolog.profile_zip \
+    --archive "${GLM_IMAGE2_SAMPLE_ARCHIVE:?Set the path to the case1 sample ZIP}" \
+    --stage "$stage" --trials 101 --device 0 --output "build/glm-image2-a5-$stage"
+done
+```
