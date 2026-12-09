@@ -95,6 +95,36 @@ def _invocation_signature(operator, tensors, invocation):
         physical_layouts=result.physical_layouts[:-output_count] + ("ND",) * output_count)
 
 
+def _short_li_profile(query, key, weights, sparse_count, qends, kends, backend, kernel_id, out):
+    """Cache the ordinary selected runner only for validated single-sequence eager calls."""
+    import torch
+    from flashinfer.runtime.dispatch import operator_runner_profiles
+    from flashinfer.runtime.runner import _argument_profile
+
+    if (backend != "catlass_dsl" or kernel_id is not None or out is not None
+            or type(sparse_count) is not int or sparse_count != 2048
+            or type(query) is not torch.Tensor or type(key) is not torch.Tensor
+            or type(weights) is not torch.Tensor or query.ndim not in (3, 4) or key.ndim != query.ndim
+            or query.device.type != "npu" or query.shape[-3] not in (1024, 4096)
+            or torch.compiler.is_compiling() or torch.jit.is_tracing()
+            or torch.is_autocast_enabled("npu") or torch._C._are_functorch_transforms_active()
+            or any(t.requires_grad for t in (query, key, weights))):
+        return None
+    if qends is not None or kends is not None:
+        if query.ndim != 3 or not all(
+                type(ends) in (list, tuple) and len(ends) == 1
+                and type(ends[0]) is int and ends[0] == tensor.shape[0]
+                for ends, tensor in ((qends, query), (kends, key))):
+            return None
+    profile = _argument_profile((query, key, weights), {})
+    if profile is not None:
+        profiles = operator_runner_profiles(get_global_registry(),
+                ("attention.lightning_indexer", "catlass_dsl", None), current_hardware())
+        if profiles is not None:
+            return profiles, ("li_single_sequence", profile)
+    return None
+
+
 def execute(name, arguments):
     import torch
     operator = definition(name)
@@ -121,6 +151,14 @@ def execute(name, arguments):
         outputs = tuple(allocate_output(s) for s in invocation.outputs)
         tensors = invocation.inputs + outputs
     runner(*tensors, **invocation.attributes)
+    if name == "lightning_indexer" and tensors[0].shape[-3] in (1024, 4096):
+        cached = _short_li_profile(*invocation.inputs, arguments["sparse_count"],
+                arguments.get("actual_seq_lengths_query"), arguments.get("actual_seq_lengths_key"),
+                arguments.get("backend"), arguments.get("kernel_id"), arguments.get("out"))
+        if cached is not None:
+            from flashinfer.runtime.dispatch import remember_operator_runner
+            profiles, profile = cached
+            remember_operator_runner(profiles, profile, (get_global_registry().get(kid).runner, invocation.outputs[0]))
     return outputs[0] if len(outputs) == 1 else outputs
 
 
@@ -169,6 +207,25 @@ def public_function(name):
             raise ValueError("out must supply every declared output Tensor")
         getattr(torch.ops.flashinfer, name + "_out")(**arguments, **dict(zip(output_names, outputs)))
         return outputs[0] if len(outputs) == 1 else tuple(outputs)
+    if name == "lightning_indexer":
+        ordinary = call
+
+        def call(query, key, weights, *, sparse_count=2048, actual_seq_lengths_query=None,
+                 actual_seq_lengths_key=None, out=None, backend=None, kernel_id=None):
+            if getattr(query, "ndim", 0) in (3, 4) and query.shape[-3] in (1024, 4096):
+                cached = _short_li_profile(query, key, weights, sparse_count,
+                        actual_seq_lengths_query, actual_seq_lengths_key, backend, kernel_id, out)
+                if cached is not None:
+                    profiles, profile = cached
+                    hit = profiles.get(profile)
+                    if hit is not None:
+                        runner, spec = hit
+                        result = allocate_output(spec)
+                        runner(query, key, weights, result)
+                        return result
+            return ordinary(query, key, weights, sparse_count=sparse_count,
+                    actual_seq_lengths_query=actual_seq_lengths_query, actual_seq_lengths_key=actual_seq_lengths_key,
+                    out=out, backend=backend, kernel_id=kernel_id)
     call.__name__ = name
     call.__qualname__ = name
     call.__module__ = "flashinfer." + record["domain"]
