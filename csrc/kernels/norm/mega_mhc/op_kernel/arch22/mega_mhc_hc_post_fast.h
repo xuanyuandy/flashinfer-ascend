@@ -65,6 +65,7 @@ public:
         const MegaMhcTilingData* tiling, TPipe* pipe)
     {
         tiling_ = tiling;
+        gramMode_ = (tiling->reserved1 != 0U); // P0: 平方和由 AIC Gram 计算
         xGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(xSrc));
         resGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(residual));
         postGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(post));
@@ -85,48 +86,61 @@ public:
             dA_ = kDMax;
         }
 
-        pipe->InitBuffer(inX0Buf_, dA_ * static_cast<uint32_t>(sizeof(T)));
-        pipe->InitBuffer(inX1Buf_, dA_ * static_cast<uint32_t>(sizeof(T)));
-        pipe->InitBuffer(inR0Buf_, HC_MULT * dA_ * static_cast<uint32_t>(sizeof(T)));
-        pipe->InitBuffer(inR1Buf_, HC_MULT * dA_ * static_cast<uint32_t>(sizeof(T)));
-        pipe->InitBuffer(xCastBuf_, dA_ * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(resCastBuf_, dA_ * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(outAccBuf_, HC_MULT * dA_ * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(outBfBuf_, 2U * HC_MULT * dA_ * static_cast<uint32_t>(sizeof(T)));
-        pipe->InitBuffer(postRowBuf_, HC_MULT_ALIGN * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(combRowBuf_, HC_MULT * HC_MULT * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(postBrcbBuf_, HC_MULT_ALIGN * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(combBrcbBuf_, HC_MULT * HC_MULT * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(accSqBuf_, 64U * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(sqScalBuf_, kSqGroupRows * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(compatBuf_, dA_ * static_cast<uint32_t>(sizeof(T)));
+        // P37：UB 缓冲的分配改成表驱动。每次 pipe->InitBuffer 内联后是一段固定的句柄表操作，逐个展开成
+        // 一大段只执行一次的直线代码（阶段 A 与阶段 C 的 Init 合计约 10.8 KB，小 S 上取指是固定成本，见
+        // a3_compare REPORT §10.28）。表里的次序与原来的调用次序相同，UB 布局不变。
+        // P19（平方和累加器加宽）：原「xCast 1·dA + sqAcc 1·dA」两块换成一块 2·dA 的平方和累加器
+        // （行 0/2 累加到前半、行 1/3 累加到后半），每 chunk 的平方和由 4 条 16-repeat 的链式 MulAddDst
+        // 变成 2 条 32-repeat；Cast 临时量 xCast 挪到缓冲区末尾（原 accSq + sqScal 的位置）。
+        // UB 净变化 +64 B（累加器 +4 KB，accSq/sqScal -4.25 KB，下面的 pad +256 B）。
+        // 累加器之后补 256 B：累加器占 bank 行 16..47；若 outAcc 紧随其后（bank 行 32 起），outAcc 第 2/3 行
+        // （bank 行 16 起）会与累加器逐 repeat 同 bank（写读冲突），补 256 B 后 outAcc 自 bank 行 40 起。
+        // P3（UB bank 冲突规避，220x 规则：bank = (addr/32) mod 48，group = bank mod 16；读写同 bank、
+        // 读读同 group 起冲突）。TPipe 按 32 B 对齐连续分配，dA=1024 时 xCast/resCast/outAcc/tempAcc 的
+        // 起始偏移依次为 20480/24576/28672/45056 B：tempAcc 与 xCast 同 bank（相差 192 行 ≡ 0 mod 48），
+        // outAcc 与 tempAcc 同 group（相差 128 行 ≡ 32 mod 48）。在 outAcc 之后补 256 B（8 个 bank 行），
+        // 使 tempAcc/outBf 整体后移：tempAcc 与 xCast 的 bank 差变为 8，outAcc 与 tempAcc 的 group 差变为 8。
+        // 缓冲的可见长度不变（Get<float>() 仍按原大小），host 的 stage A UB 模型同步 +256 B。
+        TBuf<TPosition::VECCALC>* const bufs[] = {
+            &inX0Buf_, &inX1Buf_, &inR0Buf_, &inR1Buf_, &sqAccBuf_, &sqAccPadBuf_, &outAccBuf_, &tempAccBuf_,
+            &outBfBuf_, &postRowBuf_, &combRowBuf_, &postBrcbBuf_, &combBrcbBuf_, &xCastBuf_, &sqScalBuf_, &compatBuf_};
+        const uint32_t lens[] = {
+            dA_ * static_cast<uint32_t>(sizeof(T)), dA_ * static_cast<uint32_t>(sizeof(T)), HC_MULT * dA_ * static_cast<uint32_t>(sizeof(T)), HC_MULT * dA_ * static_cast<uint32_t>(sizeof(T)),
+            2U * dA_ * static_cast<uint32_t>(sizeof(float)), SQ_ACC_BANK_PAD_BYTES, HC_MULT * dA_ * static_cast<uint32_t>(sizeof(float)) + STAGE_A_BANK_PAD_BYTES,
+            HC_MULT * dA_ * static_cast<uint32_t>(sizeof(float)), 2U * HC_MULT * dA_ * static_cast<uint32_t>(sizeof(T)), HC_MULT_ALIGN * static_cast<uint32_t>(sizeof(float)), HC_MULT * HC_MULT * static_cast<uint32_t>(sizeof(float)),
+            HC_MULT_ALIGN * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)), HC_MULT * HC_MULT * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)), dA_ * static_cast<uint32_t>(sizeof(float)),
+            kSqGroupRows * static_cast<uint32_t>(sizeof(float)), dA_ * static_cast<uint32_t>(sizeof(T))};
+#pragma nounroll
+        for (uint32_t i = 0U; i < sizeof(bufs) / sizeof(bufs[0U]); ++i) {
+            pipe->InitBuffer(*bufs[i], lens[i]);
+        }
 
         inX0_ = inX0Buf_.Get<T>();
         inX1_ = inX1Buf_.Get<T>();
         inR0_ = inR0Buf_.Get<T>();
         inR1_ = inR1Buf_.Get<T>();
         xCast_ = xCastBuf_.Get<float>();
-        resCast_ = resCastBuf_.Get<float>();
+        sqAcc_ = sqAccBuf_.Get<float>();
         outAcc_ = outAccBuf_.Get<float>();
+        tempAcc_ = tempAccBuf_.Get<float>();
         outBf_ = outBfBuf_.Get<T>();
         postRow_ = postRowBuf_.Get<float>();
         combRow_ = combRowBuf_.Get<float>();
         postBrcb_ = postBrcbBuf_.Get<float>();
         combBrcb_ = combBrcbBuf_.Get<float>();
-        accSq_ = accSqBuf_.Get<float>();
         sqScal_ = sqScalBuf_.Get<float>();
         compatHi_ = compatBuf_.Get<T>();
-        // P3 宽平方和累加器：resCast_（dA_ floats）承接 4 行平方，共 dA_/64 个 64 路分组。
+        // P3 宽平方和累加器（P19 加宽为 2·dA_ floats）：前 dA_/64 个分组承接行 0/2，后 dA_/64 个承接行 1/3。
         // 为实现这一点，comb 累加的逐 j FP32 残差改由 xCast_ 承载（其 x 值在 4 条初始
-        // Mul 之后已消费），resCast_ 全程只作平方和累加器（跨 chunk 保持）。
+        // Mul 之后已消费），sqAcc_ 全程只作平方和累加器（跨 chunk 保持）。
         sqBanks_ = dA_ / 64U;
 
         // postRow_ 只有前 HC_MULT 个 float 被逐 token 覆盖，Brcb 一次读满 8 个 float，
         // 故先把高 4 个归零（Brcb 结果里这些通道不使用，仅为确定性）。
         Duplicate(postRow_, 0.0F, static_cast<int32_t>(HC_MULT_ALIGN));
-        // RED-5：xCast_/resCast_ 的尾段会被 MulAddDst 按 64 对齐批量读取，先清零
+        // RED-5：xCast_/sqAcc_ 的尾段会被 MulAddDst 按 64 对齐批量读取，先清零
         Duplicate(xCast_, 0.0F, static_cast<int32_t>(dA_));
-        Duplicate(resCast_, 0.0F, static_cast<int32_t>(dA_));
+        Duplicate(sqAcc_, 0.0F, static_cast<int32_t>(2U * dA_));
         PipeBarrier<PIPE_V>();
         // 释放方向的初始信用（SetFlag 在 V 流水上，故天然排在 Duplicate 之后）
         SetFlag<HardEvent::V_MTE2>(EV_IN_V_TO_MTE2_0);
@@ -149,7 +163,9 @@ public:
     //   P7：每对处理 2*dA_ 元素（两次源 DMA 一次等齐、hi/lo 各合成一次连续搬运），
     //   事件数约为逐块处理的一半；计算逐元素不变，故 hi/lo 结果与旧实现逐位一致。
     // ---------------------------------------------------------------
-    __aicore__ inline void SplitFn(GM_ADDR hcFn)
+    // deferTail（P21，仅 K-split）：函数返回时不等最后一次搬出、也不回收两个信用，由阶段 A 在发出
+    // 首 chunk 搬入之后、首次改写 outBf_ 之前回收（ReclaimSplitTail）。
+    __aicore__ inline void SplitFn(GM_ADDR hcFn, bool deferTail = false)
     {
         GlobalTensor<float> fnGm;
         fnGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(hcFn));
@@ -166,11 +182,11 @@ public:
         const uint32_t steps = CeilDivU(len, dA_);
         // 固定步数的计数循环（不使用 while：带跨流水同步的 while 循环在该编译器上
         // 实测会被错误收缩，导致部分分块既不计算也不落盘）
-        SetFlag<HardEvent::V_MTE2>(EV_SPLIT_V_TO_MTE2); // xCast_/resCast_ 初始可用
+        SetFlag<HardEvent::V_MTE2>(EV_SPLIT_V_TO_MTE2); // xCast_/sqAcc_ 初始可用
         SetFlag<HardEvent::MTE3_V>(EV_SPLIT_MTE3_TO_V); // hi/lo 输出缓冲初始可用
         // P7：两两成对处理（每次 2*dA_ 元素）——两次源 DMA 一次等齐、两次输出合成
         // 连续的一次 hi + 一次 lo 搬运，把每对的事件数由 ~14 降到 7。
-        // 源：xCast_（第 1 步）、resCast_（第 2 步，阶段 A 的首个 chunk 会重新清零）；
+        // 源：xCast_（第 1 步）、sqAcc_（第 2 步，阶段 A 的首个 chunk 会重新清零）；
         // 中间：outAcc_（hi 的 FP32 回读，阶段 A 计算前会重写）；
         // 输出：outBf_ 前 2*dA_ 为 hi（两步连续），随后 2*dA_ 为 lo（两步连续）。
         // 尾块只有 1 步时 cnt1=0，等价于单步路径；GM 侧两段仍连续（第 2 步起点 = 第 1 步 + dA_）。
@@ -189,7 +205,7 @@ public:
                 DataCopyExtParams{1U, cnt0 * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U},
                 DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
             if (cnt1 > 0U) {
-                DataCopyPad(resCast_, fnGm[g0 + static_cast<int64_t>(dA_)],
+                DataCopyPad(sqAcc_, fnGm[g0 + static_cast<int64_t>(dA_)],
                     DataCopyExtParams{1U, cnt1 * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U},
                     DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
             }
@@ -204,11 +220,11 @@ public:
                 static_cast<int32_t>(cnt0));
             if (cnt1 > 0U) {
                 // 第 2 步：hi 放在 [dA_, dA_+cnt1)，lo 放在 [3*dA_, 3*dA_+cnt1)
-                Cast(outBf_[static_cast<int64_t>(dA_)], resCast_, RoundMode::CAST_RINT,
+                Cast(outBf_[static_cast<int64_t>(dA_)], sqAcc_, RoundMode::CAST_RINT,
                     static_cast<int32_t>(cnt1));
                 Cast(outAcc_, outBf_[static_cast<int64_t>(dA_)], RoundMode::CAST_NONE,
                     static_cast<int32_t>(cnt1));
-                Sub(outAcc_, resCast_, outAcc_, static_cast<int32_t>(cnt1));
+                Sub(outAcc_, sqAcc_, outAcc_, static_cast<int32_t>(cnt1));
                 Cast(outBf_[static_cast<int64_t>(3U) * dA_], outAcc_, RoundMode::CAST_RINT,
                     static_cast<int32_t>(cnt1));
             }
@@ -224,8 +240,12 @@ public:
             SetFlag<HardEvent::MTE3_V>(EV_SPLIT_MTE3_TO_V);
         }
         // 收尾：等最后一次搬出完成并回收预置信用（随后是全局 SyncAll，无需再全流水排空）
-        WaitFlag<HardEvent::MTE3_V>(EV_SPLIT_MTE3_TO_V);
-        WaitFlag<HardEvent::V_MTE2>(EV_SPLIT_V_TO_MTE2);
+        if (deferTail) {
+            splitTailPending_ = true; // P21：留待 ReclaimSplitTail
+        } else {
+            WaitFlag<HardEvent::MTE3_V>(EV_SPLIT_MTE3_TO_V);
+            WaitFlag<HardEvent::V_MTE2>(EV_SPLIT_V_TO_MTE2);
+        }
     }
 
     // cube: 配对 AIC 逻辑块号；sub: 配对块内子核号；行区间 [mBase, mEnd)
@@ -258,14 +278,56 @@ public:
     // ---------------------------------------------------------------
     __aicore__ inline void ProcessTile(uint32_t mTile, uint32_t realMSize, uint32_t sub)
     {
+        ProcessTileImpl<true>(mTile, realMSize, sub);
+    }
+
+    // P17（stage B 的 K-split）：无握手版本——逐个 M 子 tile 生产 [mBase, mEnd) 的全部行，
+    // 计算体与 ProcessTile 完全相同（ProcessTileImpl<false>），仅不含 8/9 号 CrossCore 收发。
+    // 用于 cubeBlockDimK > 1：同一 M tile 的 h 要被 kDim 个（跨物理核的）AIC 读取，物理配对的
+    // 8/9 号信用无法配平；A/B 之间改由编排层的全局 SyncAll 排序，本函数返回时本核的
+    // h/平方和 MTE3 写已全部发出（随后的 SyncAll 以 PipeBarrier<PIPE_ALL> 排空）。
+    __aicore__ inline void ProcessNoHandshake(uint32_t mBase, uint32_t mEnd, uint32_t sub)
+    {
+        const uint32_t mL1Size = tiling_->mL1Size;
+        for (uint32_t mTile = mBase; mTile < mEnd; mTile += mL1Size) {
+            ProcessTileImpl<false>(mTile, MinU(mL1Size, mEnd - mTile), sub);
+        }
+        // P21：空行段（或未经过首 chunk）时 SplitFn 留下的尾部信用在此回收；非空时已在首 chunk 前回收
+        ReclaimSplitTail();
+        // 不论区间是否为空，Init 预置的 4 个 event 信用都必须在此回收（同 Process 的收尾）
+        FinishCredits();
+    }
+
+    // P21：回收 SplitFn(deferTail=true) 留下的两个信用。
+    //   MTE3_V(6)：SplitFn 的 hi/lo 搬出已读完 outBf_（outBf_ 的两个槽都被它用作输出区），此后阶段 A 才能写槽 0；
+    //   V_MTE2(6)：SplitFn 的 V 已读完 xCast_/sqAcc_（早已成立，与上一条一并回收）。
+    // 放在首 chunk 的搬入/门控展开之后：此时搬出多半已完成，等待不再串在关键路径上。
+    __aicore__ inline void ReclaimSplitTail()
+    {
+        if (splitTailPending_) {
+            WaitFlag<HardEvent::MTE3_V>(EV_SPLIT_MTE3_TO_V);
+            WaitFlag<HardEvent::V_MTE2>(EV_SPLIT_V_TO_MTE2);
+            splitTailPending_ = false;
+        }
+    }
+
+    // kHandshake = true：Wait(9) -> 写本 tile 全部行的 h/平方和 -> Set(8)（上面的信用模型）；
+    // kHandshake = false：去掉三处 CrossCore 收发，其余逐条相同（P17 K-split）。
+    template <bool kHandshake>
+    __aicore__ inline void ProcessTileImpl(uint32_t mTile, uint32_t realMSize, uint32_t sub)
+    {
         const uint32_t d = tiling_->d;
         const uint32_t nD = CeilDivU(d, dA_);
         const uint32_t myRowLo = SubRowLo(realMSize, sub);
         const uint32_t myRows = SubRows(realMSize, sub);
-        CrossCoreWaitFlag(FLAG_AIC_TO_AIV);
+        if constexpr (kHandshake) {
+            CrossCoreWaitFlag(FLAG_AIC_TO_AIV);
+        }
         if (myRows == 0U) {
             // 空子核也必须配平 8/9 号 flag 的计数
-            CrossCoreSetFlag<SYNC_MODE2_VAL, PIPE_MTE3>(FLAG_AIV_TO_AIC);
+            if constexpr (kHandshake) {
+                CrossCoreSetFlag<SYNC_MODE2_VAL, PIPE_MTE3>(FLAG_AIV_TO_AIC);
+            }
             return;
         }
         sqRows_ = 0U;
@@ -303,10 +365,13 @@ public:
             const uint32_t p = k & 1U;
             // 输出槽 p 的 WAR：等 MTE3 写完该槽上一轮的内容后才允许 V 覆盖（Init 预置 2 个信用）
             WaitFlag<HardEvent::MTE3_V>(Mte3ToVId(p));
+            if (splitTailPending_) {
+                ReclaimSplitTail(); // P21：首 tile 的首 chunk（outBf_ 槽 0 的第一次改写之前）
+            }
             ComputeChunk(s, p, dLen, dc == 0U);
             // 本 token 末 chunk：把宽累加器的 64 路部分和归约成 1 个标量（写入组缓冲的 lane 0）
             const bool lastDChunk = (dc + 1U) == nD;
-            if (lastDChunk) {
+            if (lastDChunk && (!gramMode_)) {
                 ReduceSq();
             }
             SetFlag<HardEvent::V_MTE2>(VToMte2Id(s));
@@ -316,17 +381,19 @@ public:
             WriteH(t, dLo, dLen, p);
             SetFlag<HardEvent::MTE3_V>(Mte3ToVId(p));
             // 组满 16 行或本 tile 末行时把平方和标量刷到 wsSquareSum[t*16]
-            if (lastDChunk) {
+            if (lastDChunk && (!gramMode_)) {
                 ++sqRows_;
                 if ((!deferSq) && (sqRows_ == kSqGroupRows || r + 1U == myRows)) {
                     FlushSq(nD, true);
                 }
             }
         }
-        if (deferSq && (sqRows_ > 0U)) {
+        if ((!gramMode_) && deferSq && (sqRows_ > 0U)) {
             FlushSq(nD, false);
         }
-        CrossCoreSetFlag<SYNC_MODE2_VAL, PIPE_MTE3>(FLAG_AIV_TO_AIC);
+        if constexpr (kHandshake) {
+            CrossCoreSetFlag<SYNC_MODE2_VAL, PIPE_MTE3>(FLAG_AIV_TO_AIC);
+        }
     }
 
     // 回收 Init 预置的信用：本核随后还要跑阶段 C（同一 event ID 空间），
@@ -358,6 +425,8 @@ public:
 private:
     static constexpr uint32_t kDAlign = 64U;
     static constexpr uint32_t kDMax = 1024U;
+    static constexpr uint32_t SQ_ACC_BANK_PAD_BYTES = 256U; // P19: 平方和累加器之后的 bank 错位 pad
+    static constexpr uint32_t STAGE_A_BANK_PAD_BYTES = 256U; // P3: outAcc 之后的 bank 错位 pad
     static constexpr uint32_t kSqGroupRows = 16U; // 平方和标量组行数（与 wsSquareSum 的 16 元素行距一致）
 
     // event ID 均为 0..7（QUE_MAX_EVENT = 8，见 kernel_macros.h）。
@@ -446,7 +515,7 @@ private:
     }
 
     // outAcc_[i*dA : i*dA+dLen] = sum_j comb[j][i] * res[j] + post[i] * x（i = 0..3）
-    // 之后把 CAST_RINT 后的 BF16 h（outBf 槽 p）4 行平方累加到宽累加器 resCast_
+    // 之后把 CAST_RINT 后的 BF16 h（outBf 槽 p）4 行平方累加到宽累加器 sqAcc_
     // （dA 个 float = repMax 个 64 路分组；token 末尾由 ReduceSq 归约成 1 个标量）。
     // 所有指令均为 PIPE_V，按序执行，故除跨流水同步外不需要 PipeBarrier<PIPE_V>；
     // P0 起 comb 累加用 MulAddDst（单次舍入），h 与兼容路径不再逐位一致（<= 1 ulp FP32），
@@ -464,26 +533,35 @@ private:
                 BinaryRepeatParams{1U, 1U, 0U, 8U, 8U, 0U});
         }
         for (uint32_t j = 0U; j < HC_MULT; ++j) {
-            // P3：逐 j 的 FP32 残差改放 xCast_（其在上面 4 条 Mul 后已空闲），
-            // resCast_ 保留为平方和宽累加器（跨 chunk 保持；见下方平方和段）。
+            // HcPost DoMal-style: 4 row Mul into tempAcc_, then one 4-row Add.
             Cast(xCast_, rs[j * dA_], RoundMode::CAST_NONE, static_cast<int32_t>(dLen));
+            PipeBarrier<PIPE_V>();
             for (uint32_t i = 0U; i < HC_MULT; ++i) {
-                // P0：Mul + Add（两次舍入）-> 单条 MulAddDst（一次舍入）。
-                // 阶段 A 每 chunk 的向量指令数由 ~53 降到 ~37，UB 流量由 28 KB/(j,i)
-                // 降到 16 KB/(j,i)。代价：comb 累加只有 1 次舍入，h 不再与兼容路径逐位一致
-                // （FP32 差 <= 1 ulp；CAST_RINT 后个别元素差 1 个 BF16 ulp），
-                // 仍在 spec 容差内，须由 ST 全量与 float64 golden 复验。
-                MulAddDst(outAcc_[i * dA_], xCast_, combBrcb_[(j * HC_MULT + i) * FLOAT_C0_SIZE],
+                Mul(tempAcc_[i * dA_], xCast_, combBrcb_[(j * HC_MULT + i) * FLOAT_C0_SIZE],
                     static_cast<uint64_t>(64U), repU8, BinaryRepeatParams{1U, 1U, 0U, 8U, 8U, 0U});
             }
+            PipeBarrier<PIPE_V>();
+            if (dLen == dA_) {
+                Add(outAcc_, outAcc_, tempAcc_, static_cast<int32_t>(HC_MULT * dLen));
+            } else {
+                for (uint32_t i = 0U; i < HC_MULT; ++i) {
+                    Add(outAcc_[i * dA_], outAcc_[i * dA_], tempAcc_[i * dA_],
+                        static_cast<uint64_t>(64U), repU8, BinaryRepeatParams{1U, 1U, 1U, 8U, 8U, 8U});
+                }
+            }
+            PipeBarrier<PIPE_V>();
         }
-        for (uint32_t i = 0U; i < HC_MULT; ++i) {
-            Cast(outBfSlot[i * dA_], outAcc_[i * dA_], RoundMode::CAST_RINT, static_cast<int32_t>(dLen));
+        if (dLen == dA_) {
+            Cast(outBfSlot, outAcc_, RoundMode::CAST_RINT, static_cast<int32_t>(HC_MULT * dLen));
+        } else {
+            for (uint32_t i = 0U; i < HC_MULT; ++i) {
+                Cast(outBfSlot[i * dA_], outAcc_[i * dA_], RoundMode::CAST_RINT, static_cast<int32_t>(dLen));
+            }
         }
         // 平方和（P3：无依赖链的宽累加器实现）
         //   旧实现 dstRepStride=0 把所有 64 元素块累加到同一组 64 lane：一条指令内的
         //   repeat 之间构成严格 RAW 链（prod 每 chunk 链长 64），向量流水无法重叠。
-        //   现改为宽累加器 resCast_（dA_ floats = dA_/64 个 64 路分组，跨 chunk 保持）：
+        //   现改为宽累加器 sqAcc_（dA_ floats = dA_/64 个 64 路分组，跨 chunk 保持）：
         //   MulAddDst 的 dstRepStride=8 让各 repeat 写入互不重叠的分组 ⇒ 无 RAW 链；
         //   chunk 内块序与累加顺序不变（每 lane 依次累加 4 行的各块），token 末由
         //   ReduceSq() 把各分组合并成 1 个标量。
@@ -493,34 +571,42 @@ private:
         //   真实 lane mask（累加器首块的清零保证未写 lane 为 0）。
         const uint32_t fullBlocks = dLen / 64U;
         const uint32_t tailLanes = dLen - fullBlocks * 64U;
-        if (firstDChunk) {
-            Duplicate(resCast_, 0.0F, static_cast<int32_t>(dA_));
+        if (firstDChunk && (!gramMode_)) {
+            Duplicate(sqAcc_, 0.0F, static_cast<int32_t>(2U * dA_));
         }
+        // Use the FP32 accumulator directly (saves one BF16->FP32 Cast per chunk).
+        if (gramMode_) {
+            return; // P0: 平方和已搬到 AIC 的 Gram，阶段 A 不再累加
+        }
+        // P19：累加器 2·dA_ floats = 前 sqBanks_ 个分组（行 0/2）+ 后 sqBanks_ 个分组（行 1/3）。
+        // 整 chunk：outAcc 的行 0/1（或行 2/3）在 UB 里连续，一条 32-repeat 的 MulAddDst 里
+        // 第 r 个 repeat 的源块 = r、目的块 = r，正好把「行 0 → 前半、行 1 → 后半」一次做完；
+        // 两条指令对同一累加器累加（行 0/2 同半、行 1/3 同半），依赖链深 2（原 4）。
         if (dLen == dA_) {
-            Cast(outAcc_, outBfSlot, RoundMode::CAST_NONE, static_cast<int32_t>(HC_MULT * dLen));
-            for (uint32_t i = 0U; i < HC_MULT; ++i) {
-                MulAddDst(resCast_, outAcc_[static_cast<int64_t>(i) * dA_],
-                    outAcc_[static_cast<int64_t>(i) * dA_], static_cast<uint64_t>(64U), repU8,
-                    BinaryRepeatParams{1U, 1U, 1U, 8U, 8U, 8U});
-            }
+            MulAddDst(sqAcc_, outAcc_, outAcc_, static_cast<uint64_t>(64U),
+                static_cast<uint8_t>(2U * rep), BinaryRepeatParams{1U, 1U, 1U, 8U, 8U, 8U});
+            MulAddDst(sqAcc_, outAcc_[static_cast<int64_t>(2U) * dA_],
+                outAcc_[static_cast<int64_t>(2U) * dA_], static_cast<uint64_t>(64U),
+                static_cast<uint8_t>(2U * rep), BinaryRepeatParams{1U, 1U, 1U, 8U, 8U, 8U});
         } else {
+            // 尾块：源块不连续，逐行做；行 i 落到由 (i & 1) 决定的那一半
             for (uint32_t i = 0U; i < HC_MULT; ++i) {
-                Cast(xCast_, outBfSlot[i * dA_], RoundMode::CAST_NONE, static_cast<int32_t>(dLen));
+                LocalTensor<float> acc = sqAcc_[(i & 1U) * sqBanks_ * 64U];
+                LocalTensor<float> src = outAcc_[static_cast<int64_t>(i) * dA_];
                 if (fullBlocks > 0U) {
-                    MulAddDst(resCast_, xCast_, xCast_, static_cast<uint64_t>(64U),
-                        static_cast<uint8_t>(fullBlocks), BinaryRepeatParams{1U, 1U, 1U, 8U, 8U, 8U});
+                    MulAddDst(acc, src, src, static_cast<uint64_t>(64U), static_cast<uint8_t>(fullBlocks),
+                        BinaryRepeatParams{1U, 1U, 1U, 8U, 8U, 8U});
                 }
                 if (tailLanes > 0U) {
                     const int64_t tailOff = static_cast<int64_t>(fullBlocks) * 64;
-                    MulAddDst(resCast_[tailOff], xCast_[tailOff], xCast_[tailOff],
-                        static_cast<uint64_t>(tailLanes), 1U,
+                    MulAddDst(acc[tailOff], src[tailOff], src[tailOff], static_cast<uint64_t>(tailLanes), 1U,
                         BinaryRepeatParams{1U, 1U, 1U, 8U, 8U, 8U});
                 }
             }
         }
     }
 
-    // 宽累加器 resCast_（sqBanks_ = dA_/64 个 64 路分组）合并为 1 个标量写入 sqScal_[sqRows_]。
+    // 宽累加器 sqAcc_（sqBanks_ = dA_/64 个 64 路分组）合并为 1 个标量写入 sqScal_[sqRows_]。
     // P5：改为**树形合并**——把分组数补到 2 的幂后按 stride 减半逐层 Add（每层一条指令、
     // repeat = stride），依赖链由 15 条降到 ceil(log2(banks)) 条；非 2 的幂分组先线性
     // 合并尾部（≤ banks - pow2 条），再走树。最后仍用硬件 WholeReduceSum 求 64 lane 和。
@@ -528,12 +614,17 @@ private:
     // 与 float64 golden 复核；分组内（64 lane 的累加顺序）不变。
     __aicore__ inline void ReduceSq()
     {
+        // P19：先把两半（行 0/2 与行 1/3）逐分组合并到前半，再走原树形归并。
+        // 数值影响：分组内由「行 0,1,2,3 依次累加」变为「(行 0,2) 与 (行 1,3) 分别累加后相加」，
+        // FP32 结合顺序变化（≤ 数 ulp），由 ST 全量与 float64 golden 复核。
+        Add(sqAcc_, sqAcc_, sqAcc_[static_cast<int64_t>(sqBanks_) * 64U], static_cast<uint64_t>(64U),
+            static_cast<uint8_t>(sqBanks_), BinaryRepeatParams{1U, 1U, 1U, 8U, 8U, 8U});
         uint32_t pow2 = 1U;
         while ((pow2 << 1U) <= sqBanks_) {
             pow2 <<= 1U;
         }
         for (uint32_t g = pow2; g < sqBanks_; ++g) {
-            Add(resCast_, resCast_, resCast_[static_cast<int64_t>(g) * 64], static_cast<uint64_t>(64U), 1U,
+            Add(sqAcc_, sqAcc_, sqAcc_[static_cast<int64_t>(g) * 64], static_cast<uint64_t>(64U), 1U,
                 BinaryRepeatParams{1U, 1U, 1U, 8U, 8U, 8U});
         }
         for (uint32_t lvl = 0U; lvl < 5U; ++lvl) { // dA<=1024 ⇒ pow2<=16 ⇒ 最多 4 层（上限 5 留余量）
@@ -541,10 +632,10 @@ private:
             if (stride == 0U) {
                 break;
             }
-            Add(resCast_, resCast_, resCast_[static_cast<int64_t>(stride) * 64], static_cast<uint64_t>(64U),
+            Add(sqAcc_, sqAcc_, sqAcc_[static_cast<int64_t>(stride) * 64], static_cast<uint64_t>(64U),
                 static_cast<uint8_t>(stride), BinaryRepeatParams{1U, 1U, 1U, 8U, 8U, 8U});
         }
-        WholeReduceSum(sqScal_[static_cast<int64_t>(sqRows_)], resCast_,
+        WholeReduceSum(sqScal_[static_cast<int64_t>(sqRows_)], sqAcc_,
             static_cast<int32_t>(64U), 1, 1, 1, 8);
     }
 
@@ -594,6 +685,8 @@ private:
     uint32_t dA_ = kDAlign;
     uint32_t sqRows_ = 0U; // 当前平方和组已积累的 token 行数
     uint32_t sqBase_ = 0U; // 当前平方和组首 token 的全局行号
+    bool splitTailPending_ = false; // P21: SplitFn(deferTail) 的尾部信用尚未回收
+    bool gramMode_ = false; // P0: AIC Gram 计算平方和（阶段 A 跳过平方和）
 
     GlobalTensor<T> xGm_;
     GlobalTensor<T> resGm_;
@@ -609,14 +702,15 @@ private:
     TBuf<TPosition::VECCALC> inR0Buf_;
     TBuf<TPosition::VECCALC> inR1Buf_;
     TBuf<TPosition::VECCALC> xCastBuf_;
-    TBuf<TPosition::VECCALC> resCastBuf_;
+    TBuf<TPosition::VECCALC> sqAccBuf_;
+    TBuf<TPosition::VECCALC> sqAccPadBuf_; // P19: 累加器与 outAcc 之间的 bank 错位 pad
     TBuf<TPosition::VECCALC> outAccBuf_;
+    TBuf<TPosition::VECCALC> tempAccBuf_;
     TBuf<TPosition::VECCALC> outBfBuf_;
     TBuf<TPosition::VECCALC> postRowBuf_;
     TBuf<TPosition::VECCALC> combRowBuf_;
     TBuf<TPosition::VECCALC> postBrcbBuf_;
     TBuf<TPosition::VECCALC> combBrcbBuf_;
-    TBuf<TPosition::VECCALC> accSqBuf_;
     TBuf<TPosition::VECCALC> sqScalBuf_;
     TBuf<TPosition::VECCALC> compatBuf_;
 
@@ -625,17 +719,17 @@ private:
     LocalTensor<T> inR0_;
     LocalTensor<T> inR1_;
     LocalTensor<float> xCast_;
-    LocalTensor<float> resCast_;
+    LocalTensor<float> sqAcc_;
     LocalTensor<float> outAcc_;
+    LocalTensor<float> tempAcc_;
     LocalTensor<T> outBf_;
     LocalTensor<float> postRow_;
     LocalTensor<float> combRow_;
     LocalTensor<float> postBrcb_;
     LocalTensor<float> combBrcb_;
-    LocalTensor<float> accSq_;
     LocalTensor<float> sqScal_;
     LocalTensor<T> compatHi_;
-    uint32_t sqBanks_ = 1U;     // 宽累加器分组数（resCast_ 内 64 路分组数 = dA_/64）
+    uint32_t sqBanks_ = 1U;     // 宽累加器分组数（sqAcc_ 内 64 路分组数 = dA_/64）
 };
 
 } // namespace MegaMhc

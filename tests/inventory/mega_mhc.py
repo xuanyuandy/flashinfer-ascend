@@ -1,15 +1,15 @@
-"""Reviewed A2 (Ascend910B) mHC fusion capability and wheel target."""
+"""Reviewed arch22 (Ascend910B/Ascend910C) mHC fusion capability and wheel target."""
 
 from flashinfer.runtime import CapabilityCase, CapabilitySpec
 from tests.inventory import ReviewedKernel
 
 
-KERNELS = (
+KERNELS = tuple(
     ReviewedKernel(
-        "ascendc/norm/mega_mhc/native/Ascend910B",
+        "ascendc/norm/mega_mhc/native/" + soc,
         CapabilitySpec(
             op="norm.mega_mhc",
-            soc_models=("Ascend910B",),
+            soc_models=(soc,),
             dtypes=("bfloat16", "float32"),
             cases=(
                 CapabilityCase(
@@ -21,5 +21,6 @@ KERNELS = (
         ),
         backend="ascendc",
         native_recipe=("mega_mhc", "native"),
-    ),
+    )
+    for soc in ("Ascend910B", "Ascend910C")
 )

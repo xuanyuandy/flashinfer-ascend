@@ -1,4 +1,4 @@
-"""Ascend C implementation of norm.mega_mhc (Ascend910B / arch22 only)."""
+"""Ascend C implementation of norm.mega_mhc (A2/A3 arch22)."""
 
 from flashinfer.ascendc.definition import (
     AscendCImplementation,
@@ -10,6 +10,7 @@ from flashinfer.jit.recipe import ShapeConstraint, TensorParameter
 from flashinfer.operators.author_api import Support
 from flashinfer.operators.norm.mega_mhc.operator import OPERATOR
 from flashinfer.runtime import CapabilityCase
+from flashinfer.runtime.targets import ARCH22_SOCS
 from .runner import make_runner
 
 # Source limits: 224 MiB user workspace + ~16 MiB system workspace, plus 512 B
@@ -27,7 +28,7 @@ IMPLEMENTATIONS = AscendCImplementation.for_targets(
     operator=OPERATOR,
     default_target="Ascend910B",
     support=Support(
-        soc_models=("Ascend910B",),
+        soc_models=ARCH22_SOCS,
         dtype=("bfloat16", "float32"),
         cases=(
             CapabilityCase(

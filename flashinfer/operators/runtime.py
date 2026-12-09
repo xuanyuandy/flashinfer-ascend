@@ -1,5 +1,6 @@
 """Common functional/out/fake execution for declaratively registered operators."""
 
+import sys
 from dataclasses import replace
 from functools import lru_cache
 from types import SimpleNamespace
@@ -95,7 +96,55 @@ def _invocation_signature(operator, tensors, invocation):
         physical_layouts=result.physical_layouts[:-output_count] + ("ND",) * output_count)
 
 
+_FAST_INVOCATION_CACHE = {}  # op -> {fast key -> (invocation, runner, kid)}
+_FAST_CACHE_LIMIT = 32
+
+
+def _fast_cache_key(name, arguments):
+    """元数据 memo 键：覆盖分发与校验的全部输入（op、backend/kernel_id、属性值、
+    每个参数的 shape/dtype/NPU format、设备）。刻意排除 data_ptr/数据值——真实
+    serving 每步换 tensor 也必须命中。out 变体（tuple 参数）走慢路径。"""
+    import torch
+    npu = sys.modules.get("torch_npu")
+    if npu is None:
+        return None
+    entries = []
+    for k in sorted(arguments):
+        v = arguments[k]
+        if isinstance(v, torch.Tensor):
+            try:
+                fmt = int(npu.get_npu_format(v))
+            except Exception:
+                return None
+            entries.append((k, tuple(v.shape), str(v.dtype), v.device.type, fmt))
+        elif isinstance(v, (int, float, str, bool)):
+            entries.append((k, v))
+        elif v is None:
+            entries.append((k, None))
+        else:
+            return None  # out=tuple 等非标参数：走完整路径
+    try:
+        dev = torch.npu.current_device()
+    except Exception:
+        dev = -1
+    return (name, dev, tuple(entries))
+
+
 def execute(name, arguments):
+    import torch
+    cache = _FAST_INVOCATION_CACHE.setdefault(name, {})
+    key = _fast_cache_key(name, arguments)
+    entry = cache.get(key) if key is not None else None
+    if entry is not None:
+        # 快路径：memo 命中。键已覆盖 signature/分发/属性校验的全部输入
+        #（shapes/dtypes/formats/属性值/backend/kernel_id/设备），可直接复用
+        # 已解析的 invocation 与 runner。
+        invocation, runner, input_names, kid = entry
+        tensors = tuple(arguments[n] for n in input_names)
+        outputs = tuple(allocate_output(spec) for spec in invocation.outputs)
+        tensors = tensors + outputs
+        runner(*tensors, **invocation.attributes)
+        return outputs[0] if len(outputs) == 1 else outputs
     import torch
     operator = definition(name)
     request, tensors, invocation = signature(name, arguments, deferred=True)
@@ -121,6 +170,13 @@ def execute(name, arguments):
         outputs = tuple(allocate_output(s) for s in invocation.outputs)
         tensors = invocation.inputs + outputs
     runner(*tensors, **invocation.attributes)
+    if key is not None:
+        # 缓存输入参数名的张量序（binding 顺序稳定；按同一 key 复用）
+        input_names = tuple(n for n, v in arguments.items()
+                            if any(v is t for t in invocation.inputs))
+        if len(cache) >= _FAST_CACHE_LIMIT:
+            cache.clear()
+        cache[key] = (invocation, runner, input_names, kid)
     return outputs[0] if len(outputs) == 1 else outputs
 
 

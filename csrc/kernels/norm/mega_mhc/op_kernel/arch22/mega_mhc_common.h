@@ -37,6 +37,8 @@ constexpr uint32_t MIX_HC_ALIGN = 128U;   // wsMix 行 pitch（FP32 block 对齐
 constexpr uint32_t BLOCK_BYTES = 32U;     // UB/GM 搬运 block 字节数
 constexpr uint32_t BLOCK_CUBE = 16U;      // Cube fractal 行数
 constexpr uint32_t K_L0_SIZE = 32U;       // L0 单次 K 长度
+constexpr uint32_t GRAM_SLOTS = 3U;       // P0: 每 AIC 的 Gram ring 槽数（流水安全）
+constexpr uint32_t ALIGN16_ELEMS = 16U;   // 分形对齐元素数（LoadData2DV2 步长单位基准）
 constexpr uint32_t FLOAT_C0_SIZE = 8U;    // FP32 的 C0 元素数
 constexpr uint32_t ROW_ALIGN = 16U;       // 行 pitch 对齐口径（BF16 32 B / d 方向分块的 16 对齐）
 // 以下 L1/L0 容量是 DAV_2201（arch22 / Ascend910B2）的架构不变量：本算子 kernel 仅在 arch22

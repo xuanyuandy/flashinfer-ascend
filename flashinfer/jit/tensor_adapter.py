@@ -12,6 +12,9 @@ from threading import RLock
 
 from flashinfer.runtime import SchemaError
 
+# P0-v14：adapter 级已校验调用 memo，按 runner 实例 id 分桶（上限 32/实例）。
+_CALL_MEMO = {}
+
 
 def _storage_span(parameter, tensor, layout):
     if tensor is None or getattr(parameter, "device", None) == "cpu" or tensor.numel() == 0:
@@ -149,11 +152,15 @@ class TorchOpPackageRunner:
             params, flat = zip(*arguments)
             _reject_output_overlap(params, flat, layouts=layouts)
 
+    # P0-v14：已校验调用的 memo（键 = 逐参数 shape/dtype/contiguity/device + 属性值）。
+    # 命中时跳过 _validate_metadata 与 validate_attributes——键已覆盖其全部输入，
+    # 非连续 tensor 会改变键并回退到完整校验路径；_validate_storage 仍每次调用执行。
     def __call__(self, *tensors, **attributes):
         names = self.recipe.tensor_parameter_names
         if len(tensors) != len(names):
             raise SchemaError("tensor adapter expected parameters %s" % (names,))
         metadata = []
+        contig = []
         for p, value in zip(self.recipe.tensor_parameters, tensors):
             if value is None:
                 metadata.append(None)
@@ -161,10 +168,20 @@ class TorchOpPackageRunner:
                 if not isinstance(value, (tuple, list)):
                     raise SchemaError("expected TensorList for " + p.name)
                 metadata.append(tuple((tuple(t.shape), t.dtype) for t in value))
+                contig.append(all(t.is_contiguous() for t in value))
             else:
                 metadata.append((tuple(value.shape), value.dtype))
-        self._validate_metadata(tuple(metadata))
-        scalar_values = self.recipe.validate_attributes(attributes)
+                contig.append(value.is_contiguous())
+        ckey = (tuple(metadata), tuple(sorted(attributes.items())),
+                tuple(contig), tuple(t.device.type for t in tensors if hasattr(t, "device")))
+        memo = _CALL_MEMO.setdefault(id(self), {})
+        scalar_values = memo.get(ckey)
+        if scalar_values is None:
+            self._validate_metadata(tuple(metadata))
+            scalar_values = self.recipe.validate_attributes(attributes)
+            if len(memo) >= 32:
+                memo.clear()
+            memo[ckey] = scalar_values
 
         if self._native_runner is None:
             self._validate_storage(tensors)

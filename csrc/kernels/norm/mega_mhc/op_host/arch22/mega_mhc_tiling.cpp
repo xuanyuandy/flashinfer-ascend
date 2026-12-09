@@ -48,6 +48,10 @@ constexpr uint32_t HC_MULT = 4U;
 constexpr uint32_t HC_MULT_ALIGN = 8U;
 constexpr uint32_t MIX_HC = 24U;
 constexpr uint32_t MIX_HC_ALIGN = 128U;
+// P23：K-split 的 wsMix 行 pitch（float 数）。每行只写 kMmadN=32 列，pitch 取 32 后各行的 128 B 首尾相接，
+// fixpipe 由「每 512 B 写 128 B」变成连续写；kernel 侧（cube 的 Fixp、mega_mhc.h 的 K 块片间隔、阶段 C 的
+// 归并行距）都从 tiling.mixHcAlign 取同一个值。
+constexpr uint32_t MIX_HC_ALIGN_KSPLIT = 32U;
 constexpr uint32_t BLOCK_CUBE = 16U;
 constexpr uint32_t SQUARE_SUM_SIZE = 16U;
 constexpr uint32_t A_L1_SIZE = 128U * 256U; // 单个 L1 buffer 的元素上限（128 KiB / sizeof(dtype)）
@@ -69,19 +73,30 @@ constexpr uint32_t K_MAX_RESOURCE_DOMAIN = 65535U;
 // P4-1 快路 M 子 tile 切分：每核 token 数据此门限才启用。P4-1/P4-2 为 32（仅 prod 命中）；
 // P5 起放宽到 16（Cube 提速后 mid 的 B 重载被 AIC 余量吸收，mid 命中流式收益 −7%）。
 constexpr uint32_t FAST_M_SPLIT_MIN_ROWS = 16U;
+// P20（M tile 行数上限）：快路流式形状的 M tile 原为「每 AIC 行数的一半」（mSplit）或 256 行（多 tile）。
+// 超过本上限时压到上限，作用有三：
+//   1) M tile 落进 Gram 门限（mL1 <= GRAM_ML1_MAX），平方和由本来在空等的 AIC 计算，阶段 A 不再算平方和
+//      （非 Gram 形状上这条路径占 kernel 的 5%~7%）；
+//   2) 阶段 C 每批 R = ceil(32/2) = 16 行、Df 由 128 升到 256，每个 d 分块的固定开销摊到 4096 个元素；
+//   3) 每个 AIV 的 tile 数增加，阶段 C 与后续 tile 的阶段 A/B 交叠更充分。
+// 实测（A3，cold-L2，交错 A/B）：S=2048 0.0%、2560 -3.6%、4096 -11.8%、8192 -21.6%。上限取 64/44/24/16 都
+// 不如 32：更小时 AIC 跟不上（每个 tile 都要重读一遍约 1.5 MB 的 fn hi/lo），更大时阶段 C 回到 R=22/Df=128。
+// 仅对流式快路形状、且原 mL1 超过上限时生效：K-split（bs <= KS_ROWS_PER_AIC*aicNum）与每 AIC 不超过 64 行的形状不变；
+// 余数不足 8 行时改为均分（见 SolveStageBFast）。
+constexpr uint32_t FAST_M_L1_TILE_CAP = 32U;
 
 // 兼容路径阶段 A（mega_mhc_hc_post.h）的 UB 模型：设计式与实测式取大
 constexpr uint32_t STAGE_A_FIXED_BYTES = 4768U;
 constexpr uint32_t STAGE_A_PER_ELEM_BYTES = 48U;
-constexpr uint32_t STAGE_A_FIXED_BYTES_ACT = 4960U;   // 实现实测固定项
+constexpr uint32_t STAGE_A_FIXED_BYTES_ACT = 4960U + 256U;   // 实现实测固定项 + P3 bank 错位 pad
 constexpr uint32_t STAGE_A_PER_ELEM_BYTES_ACT = 40U;  // 实现实测线性项
 // 快路阶段 A（mega_mhc_hc_post_fast.h）的 UB 精确模型：66*dA + 1728
 //   线性项（按 dA 计）：inX0 2 + inX1 2 + inR0 8 + inR1 8 + xCast 4 + resCast 4 + outAcc 16
 //                      + tmp 4 + outBf 双 slot 16 + 序言 hi/lo 复用缓冲 2 = 66
 //   固定项（实现 1632，模型留 96 B 余量）：postRow 32 + combRow 64 + postBrcb 256
 //          + combBrcb 512 + 平方和 64 路累加器 256 + 平方和标量组 512 = 1632 ≤ 1728
-constexpr uint32_t STAGE_A_FAST_PER_ELEM_BYTES = 66U;
-constexpr uint32_t STAGE_A_FAST_FIXED_BYTES = 1728U;
+constexpr uint32_t STAGE_A_FAST_PER_ELEM_BYTES = 82U;
+constexpr uint32_t STAGE_A_FAST_FIXED_BYTES = 1728U + 256U; // P3: 含 outAcc 后 256 B 的 bank 错位 pad
 // P0：快路阶段 A 的 d 分块上限由 512 提升到 1024。
 //   阶段 A 是**指令发射/延迟受限**（每个 chunk 固定 ~53 条向量指令，与 rep 数近似无关），
 //   分块加倍把每个 chunk 覆盖的元素数翻倍，等价于把逐元素指令开销减半；实测证据：
@@ -114,6 +129,39 @@ constexpr uint32_t STAGE_C_DF_MIN = 16U;
 // 融合后 UB 不足时按门控报告 §7 的降级档退到 r=24/df=512 或 r=32/df=256
 // （穿刺实测投影 0.83× / 0.87× 目标；更小的 df 或更小的 R 只作为最后兜底）
 constexpr uint32_t STAGE_C_DF_PREF_MIN = 256U;
+
+// P7（Gram 扩域）：Gram 平方和路径的 M tile 上限。原门控 mL1Size <= 48 是保守回退（注释自述
+// "避免大 tile 的 L0B/L0C 容量风险"），并非硬件上限。按 DAV_2201 的 L0 约束：
+//   L0A：mA * kStep <= 16384（P5 档位 256/128/64 下恒成立）
+//   L0B：2*8192 + mA*kStep <= 32768（mA=64、kStep=256 时恰为 32768）
+//   LoadData2D repeat = (mA/16)*(kStep/16) <= 255（uint8）
+//   L0C：Gram 写在偏移 0，投影写在 L0C_A2_BUF_OFFSET(4096) 起，二者不重叠要求 mA*mA <= 4096，即 mA <= 64。
+// 此前这里按「4096 + mA*mA <= 32768」写成 mA<=160，漏了 Gram 自己占的那一段：mA>64 时两片 L0C 重叠，
+// 实测 S=3584 的 y 有 93% 超差。把 Gram 挪到投影区之后（偏移 8192）可到 mA<=128，见
+// a3_compare_20261130/experiments/p8_gram_l0c_overlap/；未并入（P20 之后快路流式形状的 mL1 <= 32）。
+constexpr uint32_t GRAM_ML1_MAX = 64U;
+// Gram 对角抽取 scratch 的行宽（float 数 = CeilAlign(mL1,16)）；默认值为原门控上限。
+constexpr uint32_t GRAM_ROW_FLOATS_LEGACY = 48U;
+
+// P7（R 上限）：流式阶段 C 的批行数 R 的上限。stage C 的 UB 按 R*Df 线性增长，R 跟随 M tile
+// 无界增长会把 Df 逐级挤塌（v11 实测 Df 在 S=2880/4096/6144 处 128→64→32→16），而 YPass 每个
+// d 分块的固定开销不随 Df 摊薄。22 = S=2048（mL1=43，cold-L2 上融合反超链式的形状）的 R，
+// 其 R/Df=22/128 即此处要维持的档位；其余形状由 batch 循环按 22 行分批。
+constexpr uint32_t STAGE_C_STREAM_R_CAP = 22U;
+// P17（stage B 的 K-split）：M 方向用不满 AIC 的小形状，把 AIC 分给 K 方向。
+// 依据（msopprof 逐核，REPORT §10.16）：cubeBlockDimK == 1 时每个 AIC 独走全部 K——d=4096 下是 64 个
+// k=256 子块的串行 L1->L0->M 流水，AIV 等配对 AIC 的时间 S=64 为 25.4 us、S=256 为 22.7 us；
+// K-split（每个 AIC 负责一个 1024 的 chunk，kDim=16）把每个 AIC 的子块数降到 4，权重读取总量也从
+// 24x3 MB 降到 3 MB。实测（A3，cold-L2，见 a3_compare 报告 §10.18）：S=64 88.7 -> 67.0 us、
+// S=256 122.8 -> 109.6 us；kDim 降到 8 时 S=256 再慢 2.9 us，故 K 块数取上限。
+// 代价：逐 tile 的 8/9 号是物理配对信用，无法在「一个 h 生产者对多个跨物理核 AIC」之间配平，K-split
+// 改用全局屏障排序（阶段 A 之后一次、阶段 B 之后一次），且没有 A/C 重叠可丢。
+// 适用范围：bs <= KS_ROWS_PER_AIC * aicNum（每 AIC 不超过 16 行，即 8 行/AIV；A3 上 = 384）。
+//   bs < 16*aicNum 的形状在原编排下本就是非流式（mSplit 的下界），K-split 全部有收益
+//   （S=64 −23%、256 −11%、383 −4%）；bs = 16*aicNum（流式的第一个形状）−11%。
+//   再往上归并与阶段 B 随 R 变长：S=416/448 持平、480 −3%、512 +2%、767 +12%，故止于此。
+// K 段取整 chunk（kChunkSize=1024）：kDim = min(AIC 数, chunk 数)，chunk 数不足 2 时等价于不切分。
+constexpr uint32_t KS_ROWS_PER_AIC = 16U;
 constexpr uint32_t STAGE_C_FB_COUNT = 2U;
 constexpr uint32_t STAGE_C_FB_ROWS[STAGE_C_FB_COUNT] = {24U, 32U};
 constexpr uint32_t STAGE_C_FB_DF[STAGE_C_FB_COUNT] = {512U, 256U};
@@ -161,7 +209,10 @@ inline uint64_t StageABytes(uint32_t dSegMax)
 }
 
 // 阶段 C 的 UB 精确模型（与 mega_mhc_hc_pre_vector.h 的 InitBuffer 逐项一致）
-inline uint64_t StageCBytes(uint32_t r, uint32_t df, bool bf16)
+// gramRowFloats：Gram 对角抽取 scratch 的行宽（float 数），仅在 gram=true 时参与；
+// 默认 48 = 原门控上限，保证既有调用点的数值不变。
+inline uint64_t StageCBytes(uint32_t r, uint32_t df, bool bf16, bool gram = false,
+    uint32_t gramRowFloats = GRAM_ROW_FLOATS_LEGACY)
 {
     const uint32_t perRdf = bf16 ? STAGE_C_PER_RDF_BYTES_FAST : STAGE_C_PER_RDF_BYTES_COMPAT;
     const uint64_t linear = static_cast<uint64_t>(perRdf) * r * df;
@@ -170,7 +221,15 @@ inline uint64_t StageCBytes(uint32_t r, uint32_t df, bool bf16)
     const uint64_t b4r = static_cast<uint64_t>(256U) * CeilDivU32(r, 2U);           // 64*ceil(4r/8) 个 float
     // scal 按 Brcb 的 src 长度约束取 8*ceil(4r/8)：奇数 r 比 4r 多 4 个 float（16 B）
     const uint64_t scalPad = ((r * HC_MULT) % FLOAT_C0 != 0U) ? 16ULL : 0ULL;
-    return linear + perR + sRedRstd + b4r + scalPad + STAGE_C_FIXED_BYTES;
+    // Gram 路径（P0-v8 / P7）：对角抽取的行块 scratch（r x CeilAlign(mL1,16) floats）。
+    // P7 起行宽按实际 M tile 参数化（原实现写死 48 B/float 即 192 B/行）。
+    const uint64_t gramBytes = gram ?
+        (static_cast<uint64_t>(r) * gramRowFloats * static_cast<uint64_t>(sizeof(float)) + 64U) : 0ULL;
+    // P34（Sinkhorn 的 64-lane 窗口）：g_ 至少 8*ceil(r/2) 个 32 B 块并多留 3 块（末窗口的列和加法越过末端
+    // 读取），col_ 取 8*ceil(r/2) 个块。perR 里已含原来的 g_（128·r）与 col_（32·r），这里只计增量。
+    const uint32_t winBlocks = FLOAT_C0 * CeilDivU32(r, 2U);
+    const uint64_t sinkhornWindow = static_cast<uint64_t>(winBlocks) * 64U + 96ULL - 160ULL * r;
+    return linear + perR + sRedRstd + b4r + scalPad + STAGE_C_FIXED_BYTES + gramBytes + sinkhornWindow;
 }
 
 struct StageBTiling {
@@ -186,6 +245,7 @@ struct StageBTiling {
     uint32_t dSegMax = 0U;
     uint32_t aivProdBlocks = 0U;
     bool mSplit = false; // P4-1 快路 M 子 tile 切分是否启用（仅日志/诊断，不进入 TilingData）
+    bool kSplit = false; // P17 快路 stage B 的 K-split（不进入 TilingData；由 cubeBlockDimK > 1 体现）
 };
 
 // 兼容路径：求解阶段 B 的分块（依赖 cubeBlockDimM 的候选值）
@@ -196,6 +256,7 @@ inline void SolveStageB(uint32_t bs, uint32_t k, uint32_t aicNum, uint32_t mDim,
     out.kDimNum = (aicNum / mDim > 1U) ? (aicNum / mDim) : 1U;
     out.splitKSize = RoundUpU32(CeilDivU32(k, out.kDimNum), 256U);
     out.cubeBlockDimK = CeilDivU32(k, out.splitKSize);
+    out.aivProdBlocks = 2U * out.cubeBlockDimM * out.cubeBlockDimK;
     out.mL1Size = MinU32(out.multCoreSplitMSize, M_L1_MAX);
     const uint32_t kL1Cap = MinU32(A_L1_SIZE / out.mL1Size, K_L1_MAX);
     out.kL1Size = FloorAlignU32(kL1Cap, 128U);
@@ -235,19 +296,43 @@ inline uint32_t FastDSeg(uint32_t d)
 //       三 shape 中只有 prod 命中（等价于穿刺建议的 shape 白名单）。P0 曾因对 mid/small
 //       也切分而回滚；本条件保证 mid/small 不上该路径。
 //   回滚方式：删除本分支即回到 mL1Size = min(rows, 256) 的单 tile 行为。
+// P17（stage B 的 K-split，常量推导见 KS_ROWS_PER_AIC 处）：bs <= KS_ROWS_PER_AIC*aicNum 且 K 至少
+//   2 个 chunk 时，阶段 B 取 cubeBlockDimM = 1（每 AIC 逻辑块 = 全部 M 行 x 一段 K），kDim 个 AIC
+//   分摊 K；全部 AIV 都是生产者（aivProdBlocks = aivNum：SplitFn 与阶段 A 仍按 48 核平分，阶段 A 的
+//   行分区由 kernel 侧按 aivProdBlocks/2 组平分 bs，不使用 multCoreSplitMSize）；mSplit 关闭（单 M tile）。
 inline void SolveStageBFast(uint32_t bs, uint32_t k, uint32_t aicNum, uint32_t aivNum, uint32_t typeBytes,
     StageBTiling& out)
 {
-    out.cubeBlockDimM = aicNum;
-    out.multCoreSplitMSize = CeilDivU32(bs, aicNum); // 快路按 token 流式，无需 16 对齐
+    const uint32_t kChunks = CeilDivU32(k, K_CHUNK_SIZE_DEFAULT);
+    const bool kSplitFast = (bs <= KS_ROWS_PER_AIC * aicNum) && (MinU32(aicNum, kChunks) >= 2U);
+    out.kSplit = kSplitFast;
+    out.cubeBlockDimM = kSplitFast ? 1U : aicNum;
+    out.multCoreSplitMSize = CeilDivU32(bs, out.cubeBlockDimM); // 快路按 token 流式，无需 16 对齐
     out.kDimNum = 1U;
     out.splitKSize = RoundUpU32(k, 256U);
+    if (kSplitFast) {
+        out.kDimNum = MinU32(aicNum, kChunks);
+        out.splitKSize = CeilDivU32(kChunks, out.kDimNum) * K_CHUNK_SIZE_DEFAULT;
+    }
     out.cubeBlockDimK = CeilDivU32(k, out.splitKSize);
     const uint32_t mRows = MinU32(out.multCoreSplitMSize, M_L1_MAX);
-    const uint32_t aivProdBlocks = 2U * out.cubeBlockDimM * out.cubeBlockDimK;
-    out.mSplit = (aivProdBlocks == aivNum) && (out.multCoreSplitMSize >= FAST_M_SPLIT_MIN_ROWS) &&
-        (out.multCoreSplitMSize <= M_L1_MAX);
-    out.mL1Size = out.mSplit ? CeilDivU32(mRows, 2U) : mRows;
+    const uint32_t aivProdBlocks = kSplitFast ? aivNum : (2U * out.cubeBlockDimM * out.cubeBlockDimK);
+    out.aivProdBlocks = aivProdBlocks;
+    out.mSplit = (!kSplitFast) && (aivProdBlocks == aivNum) &&
+        (out.multCoreSplitMSize >= FAST_M_SPLIT_MIN_ROWS) && (out.multCoreSplitMSize <= M_L1_MAX);
+    const uint32_t mL1Base = out.mSplit ? CeilDivU32(mRows, 2U) : mRows;
+    out.mL1Size = mL1Base;
+    // P20：流式快路形状的 M tile 超过上限时压到上限。K-split 不参与：它的 mL1Size 是 cube 内部的行分块，
+    // 压小只会让每个 AIC 反复重读自己那段 fn（实测 S=256/384 因此慢 2%/4%）。余数不足上限 1/4 的形状
+    // 改为均分到 ceil(mRows/上限) 个 tile，避免 1~7 行的尾 tile。
+    if ((!kSplitFast) && (mL1Base > FAST_M_L1_TILE_CAP)) {
+        const uint32_t tileTail = mRows % FAST_M_L1_TILE_CAP;
+        if ((tileTail != 0U) && (tileTail < FAST_M_L1_TILE_CAP / 4U)) {
+            out.mL1Size = CeilDivU32(mRows, CeilDivU32(mRows, FAST_M_L1_TILE_CAP));
+        } else {
+            out.mL1Size = FAST_M_L1_TILE_CAP;
+        }
+    }
     const uint32_t slotElems = A_L1_BYTES / typeBytes;
     const uint32_t mAligned = RoundUpU32(out.mL1Size, ROW_ALIGN);
     const uint32_t kL1Cap = MinU32(slotElems / ((mAligned < ROW_ALIGN) ? ROW_ALIGN : mAligned), K_L1_MAX);
@@ -260,15 +345,26 @@ inline void SolveStageBFast(uint32_t bs, uint32_t k, uint32_t aicNum, uint32_t a
 
 inline uint64_t WsHqBytes(const StageBTiling& b)
 {
+    // P17：K-split 的快路不使用 wsHq staging（同快路），wsHq 只需容纳 wsFn。按逻辑块数（kDim）与
+    // 单 M tile（mL1 可到 256）套用容量式会白占几十 MB 的 workspace。
+    if (b.kSplit) {
+        return 0UL;
+    }
     const uint64_t uBlk = static_cast<uint64_t>(b.cubeBlockDimM) * b.cubeBlockDimK;
     return uBlk * 2UL * b.mL1Size * b.kStagingPitch * static_cast<uint64_t>(sizeof(float));
+}
+
+// wsMix 的行 pitch（float）：K-split 为 32（P23），其余 128
+inline uint32_t MixRowFloats(const StageBTiling& b)
+{
+    return b.kSplit ? MIX_HC_ALIGN_KSPLIT : MIX_HC_ALIGN;
 }
 
 inline uint64_t WsMixBytes(const StageBTiling& b, uint32_t bs)
 {
     // 行数按 bs（非 16 对齐）：wsMix 只会写到 [0, bs) 行，按 bs 计与 DESIGN §3.9.3 容量式逐值一致
     const uint64_t rows = static_cast<uint64_t>(bs);
-    return static_cast<uint64_t>(b.cubeBlockDimK) * rows * MIX_HC_ALIGN * static_cast<uint64_t>(sizeof(float));
+    return static_cast<uint64_t>(b.cubeBlockDimK) * rows * MixRowFloats(b) * static_cast<uint64_t>(sizeof(float));
 }
 
 inline uint64_t WsSqBytes(const StageBTiling& b, uint32_t bs)
@@ -278,8 +374,9 @@ inline uint64_t WsSqBytes(const StageBTiling& b, uint32_t bs)
 }
 
 // 给定 R 下不超过预算的最大 2 的幂 Df（16 <= Df <= min(1024, RoundUp16(d))）；
-// 返回 0 表示该 R 下无可行 Df
-inline uint32_t PickDfForRows(uint32_t d, uint32_t r, uint64_t budget, bool bf16)
+// 返回 0 表示该 R 下无可行 Df。gramRowFloats 仅在 gram=true 时生效（见 StageCBytes）。
+inline uint32_t PickDfForRows(uint32_t d, uint32_t r, uint64_t budget, bool bf16, bool gram = false,
+    uint32_t gramRowFloats = GRAM_ROW_FLOATS_LEGACY)
 {
     uint32_t dfCap = STAGE_C_DF_MIN;
     const uint32_t dfLimit = MinU32(STAGE_C_DF_MAX, RoundUpU32(d, ROW_ALIGN));
@@ -287,7 +384,7 @@ inline uint32_t PickDfForRows(uint32_t d, uint32_t r, uint64_t budget, bool bf16
         dfCap *= 2U;
     }
     for (uint32_t df = dfCap; df >= STAGE_C_DF_MIN; df /= 2U) {
-        if (StageCBytes(r, df, bf16) <= budget) {
+        if (StageCBytes(r, df, bf16, gram, gramRowFloats) <= budget) {
             return df;
         }
     }
@@ -603,22 +700,68 @@ static ge::graphStatus TilingMegaMhc(gert::TilingContext* context)
     // 非流式形状保持 v1.8 的「优先 R = cRowsPerCore，设计档/降级档/兜底」逻辑不变。
     const uint32_t dfLimit = MinU32(STAGE_C_DF_MAX, RoundUpU32(d, ROW_ALIGN));
     bool stageCStream = stageB.mSplit;
+    // P11：流式编排与 mSplit 解绑。mSplit（把单 M tile 一分为二）只对「每 AIC 行数 <= M_L1_MAX」有意义，
+    // 但流式编排本身对多 M tile 同样成立（StageCStreamProducer 的 produced-3 延迟消费与收尾信用按
+    // tileCnt 计算，AIC 侧的 8/9 号握手逐 tile 配平）。此前 S>=6145（每 AIC > 256 行，mL1Size=256、
+    // 多 tile）因 mSplit=false 而退回非流式路径：多一次全核 SyncAll<false>，且阶段 C 不能与后续
+    // tile 的阶段 A 重叠。条件：快路 + 单 K 块 + 全部 AIV 都是生产者 + 每 AIC 多于一个 M tile
+    //（multCoreSplitMSize > M_L1_MAX，即 mL1Size=256 的多 tile 形状；mcSplit < FAST_M_SPLIT_MIN_ROWS 的
+    // 小形状保持原非流式路径不变）。
+    const bool multiTile = stageB.multCoreSplitMSize > M_L1_MAX;
+    const bool streamEligible = (stageABf16 != 0U) && (stageB.cubeBlockDimK == 1U) &&
+        ((2U * stageB.cubeBlockDimM * stageB.cubeBlockDimK) == aivNum) && multiTile;
+    if ((!stageCStream) && streamEligible) {
+        stageCStream = true;
+    }
     // P7：small-like 快路（每核 1–2 行，bs <= 2*aivNum）也启用流式阶段 C —— 每个 AIV 只消费
     // 自己生产的 M 子 tile 行（h/平方和本地可见，wsMix 由配对 AIC 的 9 号信用保证），
     // 从而取消 A/B 之后的全核 SyncAll<false>；R 取 ceil(mL1Size/2)，Df 在预算内重解。
     if ((!stageCStream) && (stageABf16 != 0U) && (cRowsPerCore <= 2U)) {
         stageCStream = true;
     }
+    // P17：K-split（cubeBlockDimK > 1）一律非流式——流式编排依赖物理配对的 8/9 号信用，而 K-split 下
+    // 一个 h 生产者要对多个（跨物理核的）AIC，信用无法配平；A/B/C 之间改用全局屏障。
+    // 必须放在 small-like 特例之后：该特例只看 cRowsPerCore，S<=2*aivNum 的 K-split 形状会被它置为流式。
+    if (stageB.cubeBlockDimK > 1U) {
+        stageCStream = false;
+    }
+    // P0/P7：Gram 平方和用于「BF16 快路 + 流式阶段 C + 单 K 块 + M tile 不超 GRAM_ML1_MAX」
+    // （上限由 L0 容量反推，见常量处推导；原门控 48 是保守回退而非硬件上限）。
+    // 先按候选 R 判定，下方在解出 Df 后做一次 UB 可行性复核：Gram 的对角 scratch 若把 Df 挤掉
+    // 一个档位以上，则关 Gram（Gram 的收益远小于 Df 塌缩的代价，实测见 REPORT §10.12）。
+    bool gramMode = (stageABf16 != 0U) && stageCStream && (stageB.cubeBlockDimK == 1U) &&
+        (stageB.mL1Size <= GRAM_ML1_MAX);
+    // Gram 对角抽取 scratch 的行宽 = CeilAlign(mL1,16)（与 kernel 侧 gramAligned 同源）
+    uint32_t gramRowFloats = gramMode ? RoundUpU32(stageB.mL1Size, BLOCK_CUBE) : GRAM_ROW_FLOATS_LEGACY;
     uint32_t activeRows = MinU32(cRowsPerCore, STAGE_C_MAX_ROWS);
     uint32_t dFactor = 0U;
     if (stageCStream) {
-        activeRows = MinU32(CeilDivU32(stageB.mL1Size, 2U), STAGE_C_MAX_ROWS);
-        dFactor = PickDfForRows(d, activeRows, stageCAvail, stageABf16);
+        // P7（R 上限）：流式阶段 C 的批行数原为 ceil(mL1/2)（随 M tile 无界增长到 63）。
+        // stage C 的 UB 按 R*Df 线性增长，R 越大 Df 被挤得越小，而 YPass 每个 d 分块的固定开销
+        // （4 次 Cast + 4 条 CopyHRows + ~5 次跨流水同步 + 写出）不随 Df 摊薄：
+        // 实测 v11 的 Df 在 S=2880/4096/6144 处 128→64→32→16 逐级塌缩，每 token 成本同步跳升
+        // （187→190→197→199→216→289 ns/token），S=6144 时融合落后链式 70%。
+        // 把 R 钳到 STAGE_C_STREAM_R_CAP，使 Df 维持在已验证的档位（S=2048 的 R=22/Df=128）；
+        // 多出的行由 ProcessBatches 的 batch 循环处理（结构上本就支持，S=2048 即 2 批）。
+        activeRows = MinU32(CeilDivU32(stageB.mL1Size, 2U), STAGE_C_STREAM_R_CAP);
+        dFactor = PickDfForRows(d, activeRows, stageCAvail, stageABf16, gramMode, gramRowFloats);
+        // Gram 的 UB 可行性复核：不依赖 mL1 的情形（非 Gram）下同一 R 能取到的 Df。
+        // 若 Gram scratch 使 Df 变小，则关掉 Gram（保持 Df 档位优先）。
+        if (gramMode) {
+            const uint32_t dfNoGram = PickDfForRows(d, activeRows, stageCAvail, stageABf16, false);
+            if (dFactor < dfNoGram) {
+                gramMode = false;
+                gramRowFloats = GRAM_ROW_FLOATS_LEGACY;
+                dFactor = dfNoGram;
+            }
+        }
         if (dFactor == 0U) {
             // 静态门限下不可达（R <= 63、Df = 16 的固定项已在预算内）；保守回退到非流式路径，
             // 保证 TilingData 的 stageCStream 与 kernel 实际编排一致。
             stageCStream = false;
             activeRows = MinU32(cRowsPerCore, STAGE_C_MAX_ROWS);
+            gramMode = false;
+            gramRowFloats = GRAM_ROW_FLOATS_LEGACY;
         }
     }
     // 优先保 R = cRowsPerCore（决定 Sinkhorn 的批内并行度），Df 先在设计档 {1024, 256} 内取；
@@ -633,7 +776,7 @@ static ge::graphStatus TilingMegaMhc(gert::TilingContext* context)
                 dfStart *= 2U;
             }
             for (uint32_t df = dfStart; df >= STAGE_C_DF_PREF_MIN; df /= 2U) {
-                if (StageCBytes(activeRows, df, stageABf16) <= stageCAvail) {
+                if (StageCBytes(activeRows, df, stageABf16, gramMode, gramRowFloats) <= stageCAvail) {
                     dFactor = df;
                     break;
                 }
@@ -643,15 +786,27 @@ static ge::graphStatus TilingMegaMhc(gert::TilingContext* context)
                     continue; // 该降级档的 df 超出本 shape 的 d，不适用
                 }
                 const uint32_t rCand = MinU32(STAGE_C_FB_ROWS[i], activeRows);
-                if (StageCBytes(rCand, STAGE_C_FB_DF[i], stageABf16) <= stageCAvail) {
+                if (StageCBytes(rCand, STAGE_C_FB_DF[i], stageABf16, gramMode, gramRowFloats) <= stageCAvail) {
                     activeRows = rCand;
                     dFactor = STAGE_C_FB_DF[i];
                 }
             }
         }
         if (dFactor == 0U) {
+            // P9：设计档与降级档都放不下时（融合后 stage A 占用 UB，{24,512}/{32,256} 两档在 d=4096 下
+            // 为 245K/183K，早于融合时代设计，已超预算），原兜底「R 逐个减 1、取第一个可行 Df」会停在
+            // R=63/Df=16：每 d 分块仅 R*Df=1008 个元素，YPass 的固定开销几乎不摊薄。
+            // 实测 S=8192（d=4096）：AIV mte2 134 ns/token（Df=128 的形状为 46~62）、scalar +23%，
+            // 融合落后链式 74%。此处与流式路径同源：先按 STAGE_C_STREAM_R_CAP 重解，再走原兜底。
+            const uint32_t rCapped = MinU32(activeRows, STAGE_C_STREAM_R_CAP);
+            dFactor = PickDfForRows(d, rCapped, stageCAvail, stageABf16, gramMode, gramRowFloats);
+            if (dFactor != 0U) {
+                activeRows = rCapped;
+            }
+        }
+        if (dFactor == 0U) {
             for (; activeRows >= 1U; --activeRows) {
-                dFactor = PickDfForRows(d, activeRows, stageCAvail, stageABf16);
+                dFactor = PickDfForRows(d, activeRows, stageCAvail, stageABf16, gramMode, gramRowFloats);
                 if (dFactor != 0U) {
                     break;
                 }
@@ -665,11 +820,25 @@ static ge::graphStatus TilingMegaMhc(gert::TilingContext* context)
     OP_CHECK_IF(!IsPowerOfTwo(dFactor) || dFactor < STAGE_C_DF_MIN || dFactor > STAGE_C_DF_MAX,
         OP_LOGE(context, "internal tiling error, dFactor=%u must be a power of two in [16, 1024]", dFactor),
         return ge::GRAPH_FAILED);
-    OP_CHECK_IF(StageCBytes(activeRows, dFactor, stageABf16) > stageCAvail,
+    OP_CHECK_IF(StageCBytes(activeRows, dFactor, stageABf16, gramMode, gramRowFloats) > stageCAvail,
         OP_LOGE(context, "internal tiling error, stage C UB %lu B exceeds avail %lu B",
-            StageCBytes(activeRows, dFactor, stageABf16), stageCAvail),
+            StageCBytes(activeRows, dFactor, stageABf16, gramMode, gramRowFloats), stageCAvail),
         return ge::GRAPH_FAILED);
     const uint32_t dChunkLoop = CeilDivU32(d, dFactor);
+    // P0：Gram 平方和的 ring workspace。每个 AIC 逻辑块 3 个 tile 槽（流水：C(t) 在产 t+2 后、
+    // AIC 写 t+3 前完成，3 槽安全）；每槽 = mAligned 行 x 16 float 的对角块。固定大小、不随 bs 增长。
+    uint64_t wsGram = 0UL;
+    if (gramMode) {
+        const uint32_t mAligned = RoundUpU32(stageB.mL1Size, ROW_ALIGN);
+        const uint64_t uBlk = static_cast<uint64_t>(stageB.cubeBlockDimM) * stageB.cubeBlockDimK;
+        wsGram = AlignUpBytes(uBlk * 3UL * mAligned * mAligned * static_cast<uint64_t>(sizeof(float)),
+            WS_ALIGN_BYTES);
+        wsTotal += wsGram;
+        OP_CHECK_IF(wsTotal > WS_LIMIT_BYTES,
+            OP_LOGE(context, "workspace %lu B (incl. gram ring %lu B) exceeds 224 MB user limit",
+                wsTotal, wsGram),
+            return ge::GRAPH_FAILED);
+    }
 
     // ---------------- 7. 序列化 ----------------
     tiling.set_bs(bs);
@@ -678,7 +847,7 @@ static ge::graphStatus TilingMegaMhc(gert::TilingContext* context)
     tiling.set_hcMultAlign(HC_MULT_ALIGN);
     tiling.set_k(k);
     tiling.set_mixHc(MIX_HC);
-    tiling.set_mixHcAlign(MIX_HC_ALIGN);
+    tiling.set_mixHcAlign(MixRowFloats(stageB)); // P23：K-split 用 32
     tiling.set_isEmpty(0U);
     tiling.set_stageABf16(stageABf16 ? 1U : 0U);
     tiling.set_iterTimes(iters);
@@ -695,7 +864,8 @@ static ge::graphStatus TilingMegaMhc(gert::TilingContext* context)
     tiling.set_kChunkSize(stageB.kChunkSize);
     tiling.set_kStagingPitch(stageB.kStagingPitch);
     tiling.set_dSegMax(stageB.dSegMax);
-    tiling.set_aivProdBlocks(2U * stageB.cubeBlockDimM * stageB.cubeBlockDimK);
+    // P17：K-split 下为 aivNum（全部 AIV 都是 SplitFn/阶段 A 的生产者），其余形状仍为 2*M*K
+    tiling.set_aivProdBlocks(stageB.aivProdBlocks);
     tiling.set_gramStride(8U); // GatherMask 的 src0RepeatStride（基线 {1, 1, 8, 8}）
 
     tiling.set_cRowsPerCore(cRowsPerCore);
@@ -705,6 +875,7 @@ static ge::graphStatus TilingMegaMhc(gert::TilingContext* context)
     tiling.set_dFactor(dFactor);
     tiling.set_dChunkLoop(dChunkLoop);
     tiling.set_stageCStream(stageCStream ? 1U : 0U);
+    tiling.set_reserved1(gramMode ? 1U : 0U); // P0: Gram 平方和模式（流式快路）
 
     tiling.set_wsHq(wsHq);
     tiling.set_wsMix(wsMix);

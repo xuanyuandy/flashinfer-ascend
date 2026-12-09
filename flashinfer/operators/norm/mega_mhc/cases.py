@@ -84,8 +84,9 @@ def sample(torch, torch_npu, *, b=2, s=3, d=8, hc_sinkhorn_iters=20,
     options = dict(hc_mult=hc, hc_sinkhorn_iters=hc_sinkhorn_iters,
                    hc_eps=hc_eps, norm_eps=norm_eps)
     expected = golden(torch, x, residual, post, comb, hc_fn, hc_scale, hc_base, **options)
-    args = (x.npu(), residual.npu(), post.npu(), comb.npu(),
-            hc_fn.npu(), hc_scale.npu(), hc_base.npu())
+    # TorchNPU labels 4-D device tensors NCHW by default; the operator requires ND.
+    args = tuple(torch_npu.npu_format_cast(t.npu(), 2)
+                 for t in (x, residual, post, comb, hc_fn, hc_scale, hc_base))
     return args, options, expected
 
 
@@ -97,6 +98,9 @@ CASE_PARAMETERS = (
     dict(b=3, s=2, d=16, hc_sinkhorn_iters=21),
     dict(b=1, s=9, d=4, hc_sinkhorn_iters=1, hc_eps=1e-5, norm_eps=1e-5),
     dict(b=2, s=2, d=32, hc_sinkhorn_iters=50),
+    # d tail block is not a multiple of 16 elements while a y block covers
+    # several tokens: exercises the row stride of the UB -> GM y copy.
+    dict(b=1, s=49, d=1000, hc_sinkhorn_iters=20),
 )
 
 # One (atol, rtol) pair per output, from spec.yaml numerical_tolerance:

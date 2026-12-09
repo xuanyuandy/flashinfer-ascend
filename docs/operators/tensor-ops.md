@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Norm | rmsnorm、fused_add_rmsnorm、gemma_rmsnorm、layernorm | CANN 与显式 reference，输入/权重/残差和 out 约定分别校验 |
 | Gemma fused Add RMSNorm | gemma_fused_add_rmsnorm | Triton 与 reference；不是所有 Norm 共用的实现 |
-| mHC 融合 | mega_mhc | Ascend910B（A2）arch22 AOT；`hc_post → hc_pre` 融合；A3 未声明 |
+| mHC 融合 | mega_mhc | Ascend910B（A2）/ Ascend910C（A3）arch22 AOT；`hc_post → hc_pre` 融合；A3 已适配（源工作区通过矩阵正确性验证，A3 性能见 docs/reports/mega-mhc-a3-perf-20261209.md） |
 | Activation | silu_and_mul、gelu_and_mul、gelu_tanh_and_mul | CANN 与 reference，最后一维按两个操作数分半；保留上游 enable_pdl 参数，NPU 关闭 PDL |
 | RoPE | apply_rope、apply_rope_pos_ids、apply_rope_with_cos_sin_cache 及其 inplace 版本 | CANN 与 reference；位置、频率、cache、旋转格式和原地更新各有契约 |
 | Sampling | probabilities/logits 采样、top-k/top-p/min-p、renorm、mask、chain_speculative_sampling | CANN/设备侧组合与 reference；不承诺跨平台随机位级一致 |
@@ -24,9 +24,9 @@
 - 输入：`x_src[b,s,d]` BF16、`residual[b,s,4,d]` BF16；`post[b,s,4]`、`comb[b,s,4,4]`、
   `hc_fn[24,4d]`、`hc_scale[3]`、`hc_base[24]` 为 FP32
 - 属性：`hc_mult=4`、`hc_sinkhorn_iters=20`（`>=1`）、`hc_eps=1e-6`、`norm_eps=1e-6`（`>0`）
-- 支持域：Ascend910B（A2）arch22；ND 连续、静态 shape；`d<=16383`（`k=4d<=65535`）、`b*s<=320398`
-- 当前限制：A3 / Ascend910C 未声明、未验证；空 tensor（`b*s==0`）暂不可下发；图能力为
-  `NOT_CAPTURABLE`
+- 支持域：Ascend910B（A2）/ Ascend910C（A3）arch22；ND 连续、静态 shape；`d<=16383`
+  （`k=4d<=65535`）、`b*s<=320398`
+- 当前限制：空 tensor（`b*s==0`）暂不可下发；图能力为 `NOT_CAPTURABLE`
 
 ```python
 h, y, post_out, comb_out = flashinfer.mega_mhc(

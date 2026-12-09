@@ -10,18 +10,23 @@
 
 /*!
  * \file mega_mhc.cpp
- * \brief mega_mhc kernel 入口（arch22 / DAV_2201，Ascend910B only）
+ * \brief mega_mhc kernel 入口（arch22 / DAV_2201，Ascend910B / Ascend910C）
  *
  * 模板参数（与 mega_mhc_tiling_key.h 的 ASCENDC_TPL_ARGS_DECL 一一对应）：
  *   - partition：融合分区，本版本唯一取值 0
  * dtype 不参与 TilingKey：唯一合法组合 xSrc/residual/h/y = BF16，其余 FP32。
- * A3（Ascend910C / 910_93）未声明、未验证；本入口按 A2 编译。
+ * A2/A3 共用同一份 arch22 代码；Ascend910C 已在本地 910_93 环境完成构建、CPU
+ * golden 校验与和小算子链的对比测量（2026-11-30）。
  */
 
 // 本文件未直接使用 Matmul 接口，但内核编译框架生成的 wrapper 依赖该头提供的 matmul 符号，
 // 删除会在 GE/TBE 编译阶段报 "use of undeclared identifier 'matmul'"
 #include "lib/matmul_intf.h"
+#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
 #include "arch22/mega_mhc.h"
+#else
+#error "mega_mhc currently requires arch22 (__CCE_AICORE__ == 220)"
+#endif
 
 template <uint32_t partition>
 __global__ __aicore__ void fi_mega_mhc(GM_ADDR xSrc, GM_ADDR residual, GM_ADDR post, GM_ADDR comb, GM_ADDR hcFn,

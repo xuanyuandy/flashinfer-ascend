@@ -65,35 +65,61 @@ public:
         // 512 压到 256（dc 迭代 4->8、单次块长减半），净损约 8.5us，故 yOut 维持单缓冲。
         fastH_ = (sizeof(T) == 2U);
         const uint32_t hInRows = fastH_ ? HC_MULT : 1U;
-        pipe->InitBuffer(hInBuf_, hInRows * r * df * static_cast<uint32_t>(sizeof(T)));
-        pipe->InitBuffer(h32Buf_, r * df * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(y32Buf_, r * df * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(yOutBuf_, r * df * static_cast<uint32_t>(sizeof(T)));
-        pipe->InitBuffer(sPartBuf_, r * 64U * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(sRedBuf_, rstdFloats * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(rstdBuf_, rstdFloats * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(uBuf_, r * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(vBuf_, r * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(gBuf_, r * HC_MULT * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(uvStgBuf_, r * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(vStgBuf_, r * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(gStgBuf_, r * HC_MULT * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(preBuf_, r * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(poBuf_, r * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(bPreBuf_, r * HC_MULT * 2U * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(colBuf_, r * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        // Brcb 每次迭代固定读 8 个 float，src 长度须 >= 8*repeatTime（ceil(4R/8)*8）
+        // P37：分配改成表驱动（次序与原来的调用次序相同，UB 布局不变；见 mega_mhc_hc_post_fast.h 的 Init）。
+        // P34（Sinkhorn 的 64-lane 窗口）：行归一化的 Div 与列和的三条 Add 以 8 个行块为一个窗口发射，
+        // g_ 至少要有 8*ceil(R/2) 个块（奇数 R 时比 4R 多 4 块），末窗口的列和加法还要越过末端读 3 个块；
+        // 列和按窗口落位，col_ 同样取 8*ceil(R/2) 个块。host 的 StageCBytes 含同一增量。
+        const uint32_t winBlocks = FLOAT_C0_SIZE * CeilDivU(r, 2U);
+        // Brcb 每次迭代固定读 8 个 float，scal 的 src 长度须 >= 8*repeatTime（ceil(4R/8)*8）
         const uint32_t scalFloats = CeilDivU(r * HC_MULT, FLOAT_C0_SIZE) * FLOAT_C0_SIZE;
-        pipe->InitBuffer(scalBuf_, scalFloats * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(b4rBuf_, b4rFloats * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(onesBuf_, FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
-        pipe->InitBuffer(hcScaleBuf_, HC_MULT_ALIGN * static_cast<uint32_t>(sizeof(float)));
         // P7：hcBase 的 6 个 4-float 门控（betaU/betaV/betaC×4）合并为一次 6 行 16 B 搬运，
         // 行距按 UB 的 32 B block 自然展开（与 MergeMix 的 u/v 多行搬运同模式），
         // 省去 5 次小 DMA 的固定延迟。布局：[0]=betaU、[1]=betaV、[2..5]=betaC[0..3]。
-        pipe->InitBuffer(betaCBuf_, (2U + HC_MULT) * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)));
+        TBuf<TPosition::VECCALC>* const bufs[] = {
+            &hInBuf_, &h32Buf_, &y32Buf_, &yOutBuf_, &sPartBuf_, &sRedBuf_, &rstdBuf_, &uBuf_, &vBuf_, &gBuf_,
+            &uvStgBuf_, &vStgBuf_, &gStgBuf_, &preBuf_, &poBuf_, &bPreBuf_, &colBuf_, &scalBuf_, &b4rBuf_, &onesBuf_,
+            &hcScaleBuf_, &betaCBuf_};
+        const uint32_t lens[] = {
+            hInRows * r * df * static_cast<uint32_t>(sizeof(T)), r * df * static_cast<uint32_t>(sizeof(float)), r * df * static_cast<uint32_t>(sizeof(float)), r * df * static_cast<uint32_t>(sizeof(T)), r * 64U * static_cast<uint32_t>(sizeof(float)),
+            rstdFloats * static_cast<uint32_t>(sizeof(float)), rstdFloats * static_cast<uint32_t>(sizeof(float)), r * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)), r * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)),
+            (winBlocks + 3U) * BLOCK_BYTES, r * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)), r * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)),
+            r * HC_MULT * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)), r * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)), r * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)),
+            r * HC_MULT * 2U * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)), winBlocks * BLOCK_BYTES, scalFloats * static_cast<uint32_t>(sizeof(float)), b4rFloats * static_cast<uint32_t>(sizeof(float)),
+            FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float)), HC_MULT_ALIGN * static_cast<uint32_t>(sizeof(float)), (2U + HC_MULT) * FLOAT_C0_SIZE * static_cast<uint32_t>(sizeof(float))};
+#pragma nounroll
+        for (uint32_t i = 0U; i < sizeof(bufs) / sizeof(bufs[0U]); ++i) {
+            pipe->InitBuffer(*bufs[i], lens[i]);
+        }
+
+        // P0：Gram 平方和路径的缓冲（仅流式快路）。A 的行是 token（每行 k=4d），
+        // 所以 Gram 对角线就是该 token 的平方和：每 token 一行 16 float，GatherMask
+        // 直接输出 R 个标量到 sRed_；循环掩码需要 (R+15) 个相位模式。
+        gramMode_ = (tiling->reserved1 != 0U);
+        if (gramMode_) {
+            // P0-v9：对角抽取的行块 scratch（rCur x mAligned floats）。
+            // P7：行宽按 CeilAlign(mL1,16) 参数化（原实现写死 48，即原门控 mL1<=48 的上限）。
+            // 必须与 host 侧 StageCBytes 的 gramRowFloats 同源，否则 UB 预算与实际分配不一致。
+            pipe->InitBuffer(gramRowsBuf_,
+                r * CeilAlignU(tiling->mL1Size, BLOCK_CUBE) * static_cast<uint32_t>(sizeof(float)));
+        }
+
+        // P18（K-split 的归并暂存，仅快路且 cubeBlockDimK > 1）：全部 K 块的部分和先一次性搬入
+        // [kb][t][6 个 32 B 块]（块布局与 u_/v_/g_ 的行相同），只等一次 MTE2/V 同步，再用
+        // 「每个 K 块一条整行 Add + 3 条拷贝」完成累加与落位。
+        // 暂存不额外占 UB：归并在阶段 C 开头，而 hIn_（仅 YPass 读 h 时使用，Sinkhorn 之后才写入）
+        // 此时是空闲的，直接复用。需要的字节数 kDim x r x 192 <= r x Df x 8 即 Df >= 24 x kDim
+        //（d=4096 的 kDim=16 在 Df=512/1024 下成立）；放不下的形状（很大的 k 配小 Df）退回逐块的
+        // MergeMix。host 的 UB 模型因此不变。
+        mixK_ = ((sizeof(T) == 2U) && (tiling->cubeBlockDimK > 1U)) ? tiling->cubeBlockDimK : 0U;
+        if ((mixK_ > 1U) && (mixK_ * MIX_STG_ROW_FLOATS * static_cast<uint32_t>(sizeof(float)) >
+            df * hInRows * static_cast<uint32_t>(sizeof(T)))) {
+            mixK_ = 0U;
+        }
 
         hIn_ = hInBuf_.Get<T>();
+        if (gramMode_) {
+            gramRows_ = gramRowsBuf_.Get<float>();
+        }
         h32_ = h32Buf_.Get<float>();
         y32_ = y32Buf_.Get<float>();
         yOut_ = yOutBuf_.Get<T>();
@@ -117,6 +143,9 @@ public:
         betaC_ = betaCBuf_.Get<float>();
         betaU_ = betaC_;
         betaV_ = betaC_[FLOAT_C0_SIZE];
+        if (mixK_ > 1U) {
+            mixStg_ = hInBuf_.Get<float>(); // 复用 hIn_（见上方说明）
+        }
 
         GlobalTensor<float> scaleGm;
         scaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(hcScale));
@@ -158,14 +187,27 @@ public:
         scaleG_ = hcScale_.GetValue(2);
     }
 
-    // wsMix 基址（[kBlk][bs][MIX_HC_ALIGN] FP32），由编排层按 kBlk 分区传入；
+    // wsMix 基址（[kBlk][bs][mixPitch_] FP32），由编排层按 kBlk 分区传入；
     // wsSquareSum 紧随其后（workspace 布局：wsHq | wsMix | wsSq）
     __aicore__ inline void SetWs(GM_ADDR wsMixDev)
     {
         mixGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wsMixDev));
-        mixStride_ = tiling_->bs * MIX_HC_ALIGN;
+        mixPitch_ = tiling_->mixHcAlign; // P23：128，K-split 为 32
+        mixStride_ = tiling_->bs * mixPitch_;
         sqGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wsMixDev) +
             tiling_->wsMix / static_cast<uint64_t>(sizeof(float)));
+        if (gramMode_) {
+            // P0-v2：本 AIV 配对 AIC（blk/2）的 Gram ring 基址 = wsMix + wsSquareSum 之后
+            //（⚠ 基址必须同时跳过 wsMix 与 wsSquareSum 两段；漏掉 wsMix 会读到 mix 数据——
+            // v3 曾因此把 ring row0 读成了 mix 行）。
+            // 每 AIC：GRAM_SLOTS 槽 x (ceil(mL1,16))^2 float 的 ND Gram 平铺。
+            const uint32_t mAligned = RoundUp16(tiling_->mL1Size);
+            const uint64_t ringOff = ((tiling_->wsMix + tiling_->wsSquareSum) /
+                static_cast<uint64_t>(sizeof(float))) +
+                static_cast<uint64_t>(GetBlockIdx() / 2U) * GRAM_SLOTS * mAligned * mAligned;
+            gramGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wsMixDev) + ringOff);
+
+        }
     }
 
     __aicore__ inline void Process(uint32_t blk)
@@ -182,7 +224,8 @@ public:
     // 流式路径取消了全局 SyncAll<false>()，故此处必须补一次本核局部 MTE3->MTE2 同步：
     // 保证本核此前所有 MTE3 写（h、平方和标量）完成后，阶段 C 的 MTE2 读才开始。
     // 该 event 为 Set+Wait 紧邻配对，与本类 WriteOutputs 末尾的同 ID 同步互不残留信用。
-    __aicore__ inline void ProcessRows(uint32_t t0, uint32_t rBlk)
+    __aicore__ inline void ProcessRows(uint32_t t0, uint32_t rBlk, uint32_t gramSlot = 0U,
+        uint32_t gramRowLo = 0U)
     {
         if (rBlk == 0U) {
             return;
@@ -192,31 +235,38 @@ public:
         }
         const bool skipPre = preAicDone_;
         preAicDone_ = false;
-        ProcessBatches(t0, rBlk, skipPre);
+        ProcessBatches(t0, rBlk, skipPre, gramSlot, gramRowLo);
     }
 
     // P7：流式单 tile（small-like）在等待配对 AIC 的 9 号信用之前，先完成只依赖本核阶段 A
     // 输出的平方和搬运与 rstd 计算；等待 AIC（B 预取 + Cube）的停顿因此被这段计算填充。
     // wsMix 仍必须等 9 号信用后读取。调用方保证 rBlk <= activeRowFactor（单批）。
-    __aicore__ inline void ProcessRowsPreAic(uint32_t t0, uint32_t rBlk)
+    __aicore__ inline void ProcessRowsPreAic(uint32_t t0, uint32_t rBlk, uint32_t gramSlot = 0U,
+        uint32_t gramRowLo = 0U)
     {
         if ((rBlk == 0U) || (tiling_->stageABf16 == 0U)) {
             return;
         }
         MegaSyncNow<HardEvent::MTE3_MTE2>(EV_MTE3_MTE2);
         const uint32_t rCur = MinU(r_, rBlk);
-        LoadSqScalars(t0, rCur);
+        if (gramMode_) {
+            LoadGramSq(t0, rCur, gramSlot, gramRowLo);
+        } else {
+            LoadSqScalars(t0, rCur);
+        }
         RstdPass(rCur);
         preAicDone_ = true;
     }
 
 private:
-    __aicore__ inline void ProcessBatches(uint32_t t0, uint32_t rBlk, bool skipPre = false)
+    __aicore__ inline void ProcessBatches(uint32_t t0, uint32_t rBlk, bool skipPre = false,
+        uint32_t gramSlot = 0U, uint32_t gramRowLo = 0U)
     {
         const int64_t iters = tiling_->iterTimes;
         for (uint32_t b = 0U; b * r_ < rBlk; ++b) {
             const uint32_t rCur = MinU(r_, rBlk - b * r_);
             const uint32_t tStart = t0 + b * r_;
+            const uint32_t gramRowCur = gramRowLo + b * r_;
             const bool isFirstBatch = (b == 0U);
             const bool isLastBatch = ((b + 1U) * r_ >= rBlk);
             if (skipPre && (b == 0U)) {
@@ -229,7 +279,11 @@ private:
             } else if ((tiling_->stageABf16 != 0U) && (tiling_->cubeBlockDimK == 1U)) {
                 // 快路且单一 K 块：sq 与 mix 的 5 个小 DMA 一次发齐、一次等齐，
                 // 用随后的 RstdPass 计算覆盖 DMA 延迟（P7）。
-                LoadSqAndMixFast(tStart, rCur, true);
+                if (gramMode_) {
+                    LoadGramAndMixFast(tStart, rCur, true, gramSlot, gramRowCur);
+                } else {
+                    LoadSqAndMixFast(tStart, rCur, true);
+                }
                 RstdPass(rCur);
             } else {
                 if (tiling_->stageABf16 != 0U) {
@@ -240,7 +294,17 @@ private:
                     SquareSumPass(tStart, rCur);
                 }
                 RstdPass(rCur);
-                MergeMix(tStart, rCur);
+                if constexpr (sizeof(T) == 2U) {
+                    // P18：快路的 K 块归并用批量版（全部搬运只等一次；每 K 块一条整行 Add）；
+                    // 暂存放不进 hIn_ 的形状（mixK_ == 0）仍用逐块的 MergeMix
+                    if (mixK_ > 1U) {
+                        MergeMixBatched(tStart, rCur);
+                    } else {
+                        MergeMix(tStart, rCur);
+                    }
+                } else {
+                    MergeMix(tStart, rCur);
+                }
             }
             GatePass(rCur);
             // P7：快路下把 YPass 的 h 搬入提前到 Sinkhorn 前发射，用依赖链掩盖 MTE2 延迟。
@@ -259,6 +323,14 @@ private:
     static constexpr int32_t EV_INIT_DMA = 3;
     static constexpr int32_t EV_V_MTE2 = 5;
     static constexpr int32_t EV_MTE3_MTE2 = 6;
+    static constexpr int32_t EV_GRAM_V_S = 4; // P0: 对角标量抽取（4/7 在阶段 C 未占用）
+    // P25：YPass 的 h 搬入按行平面（i=0..3）各用一个 MTE2_V 事件（信用制：搬入后 Set、Cast 前 Wait）。
+    // MTE2_V 的 0 号被其它处的紧邻 Set+Wait 复用、3 号是 EV_INIT_DMA，故取 1/4/5/6。
+    static constexpr int32_t EV_MTE2_V_PLANE0 = 1;
+    static constexpr int32_t EV_MTE2_V_PLANE1 = 4;
+    static constexpr int32_t EV_MTE2_V_PLANE2 = 5;
+    static constexpr int32_t EV_MTE2_V_PLANE3 = 6;
+    static constexpr int32_t EV_GRAM_S_V = 7;
 
     // ---------------------------------------------------------------
     // h 行拷贝：rCur 个 token 的同一 hc 路、同一 d 分块（源行距 = HC_MULT*d 元素）
@@ -278,6 +350,67 @@ private:
         DataCopyPad(hIn_[static_cast<int64_t>(dstOff)], hGm_[base],
             DataCopyExtParams{static_cast<uint16_t>(rCur), dLenBytes, srcGapBytes, 0U, 0U},
             DataCopyPadExtParams<T>{false, 0U, 0U, static_cast<T>(0.0F)});
+    }
+
+    // P0-v9：ring 槽是 Gram 的 ND 平铺（mAligned x mAligned floats，行距 mAligned）。
+    // ⚠ 不能用「每行 1 float」的 2D DataCopyPad 直接抽对角：GM->UB 的每个 block 在 UB
+    // 侧按 32B 对齐落位（dstStride 单位是 block），4B 块会落到 8-float 步距上，
+    // sRed_[1..] 读到陈旧值（实证：token ≡1 mod 3 全错）。改为整块 2D 读入
+    // gramRows_（rCur 行连续），再以标量取对角值写入 sRed_。
+    __aicore__ inline void GramDiagReduce(uint32_t rCur, uint32_t gramRowLo)
+    {
+        const uint32_t mAligned = RoundUp16(tiling_->mL1Size);
+        // GramRingOffset 已含行首 gramRowLo*mAligned，对角线再加列号 gramRowLo。
+        const int64_t base = GramRingOffset(gramSlot_, gramRowLo) + static_cast<int64_t>(gramRowLo);
+        DataCopyPad(gramRows_, gramGm_[base],
+            DataCopyExtParams{static_cast<uint16_t>(rCur), mAligned * static_cast<uint32_t>(sizeof(float)),
+                0U, 0U, 0U},
+            DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
+        MegaSyncNow<HardEvent::MTE2_V>(EV_MTE2_V);
+        MegaSyncNow<HardEvent::V_S>(EV_GRAM_V_S);
+        for (uint32_t t = 0U; t < rCur; ++t) {
+            sRed_.SetValue(t, gramRows_.GetValue(static_cast<int64_t>(t) * (mAligned + 1U)));
+        }
+        MegaSyncNow<HardEvent::S_V>(EV_GRAM_S_V);
+    }
+
+    __aicore__ inline int64_t GramRingOffset(uint32_t gramSlot, uint32_t gramRowLo) const
+    {
+        const uint32_t mAligned = RoundUp16(tiling_->mL1Size);
+        return static_cast<int64_t>(gramSlot) * mAligned * mAligned +
+            static_cast<int64_t>(gramRowLo) * mAligned;
+    }
+
+    __aicore__ inline void LoadGramSq(uint32_t tStart, uint32_t rCur, uint32_t gramSlot, uint32_t gramRowLo)
+    {
+        (void)tStart;
+        gramSlot_ = gramSlot;
+        GramDiagReduce(rCur, gramRowLo);
+    }
+
+    __aicore__ inline void LoadGramAndMixFast(uint32_t tStart, uint32_t rCur, bool needWar,
+        uint32_t gramSlot, uint32_t gramRowLo)
+    {
+        if (needWar) {
+            MegaSyncNow<HardEvent::V_MTE2>(EV_V_MTE2);
+        }
+        gramSlot_ = gramSlot;
+        GlobalTensor<float> src = mixGm_[static_cast<int64_t>(tStart) * mixPitch_];
+        const uint32_t srcGapUv = (mixPitch_ - HC_MULT) * static_cast<uint32_t>(sizeof(float));
+        DataCopyPad(u_, src, DataCopyExtParams{static_cast<uint16_t>(rCur),
+            HC_MULT * static_cast<uint32_t>(sizeof(float)), srcGapUv, 0U, 0U},
+            DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
+        DataCopyPad(v_, src[static_cast<int64_t>(HC_MULT)], DataCopyExtParams{static_cast<uint16_t>(rCur),
+            HC_MULT * static_cast<uint32_t>(sizeof(float)), srcGapUv, 0U, 0U},
+            DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
+        for (uint32_t rr = 0U; rr < rCur; ++rr) {
+            DataCopyPad(g_[rr * HC_MULT * FLOAT_C0_SIZE],
+                src[static_cast<int64_t>(rr) * mixPitch_ + 2 * HC_MULT],
+                DataCopyExtParams{HC_MULT, HC_MULT * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U},
+                DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
+        }
+        MegaSyncNow<HardEvent::MTE2_V>(EV_MTE2_V);
+        GramDiagReduce(rCur, gramRowLo);
     }
 
     // ---------------------------------------------------------------
@@ -335,8 +468,8 @@ private:
     __aicore__ inline void LoadMixFast(uint32_t tStart, uint32_t rCur)
     {
         MegaSyncNow<HardEvent::V_MTE2>(EV_V_MTE2);
-        GlobalTensor<float> src = mixGm_[static_cast<int64_t>(tStart) * MIX_HC_ALIGN];
-        const uint32_t srcGapUv = (MIX_HC_ALIGN - HC_MULT) * static_cast<uint32_t>(sizeof(float));
+        GlobalTensor<float> src = mixGm_[static_cast<int64_t>(tStart) * mixPitch_];
+        const uint32_t srcGapUv = (mixPitch_ - HC_MULT) * static_cast<uint32_t>(sizeof(float));
         DataCopyPad(u_, src, DataCopyExtParams{static_cast<uint16_t>(rCur),
             HC_MULT * static_cast<uint32_t>(sizeof(float)), srcGapUv, 0U, 0U},
             DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
@@ -345,7 +478,7 @@ private:
             DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
         for (uint32_t rr = 0U; rr < rCur; ++rr) {
             DataCopyPad(g_[rr * HC_MULT * FLOAT_C0_SIZE],
-                src[static_cast<int64_t>(rr) * MIX_HC_ALIGN + 2 * HC_MULT],
+                src[static_cast<int64_t>(rr) * mixPitch_ + 2 * HC_MULT],
                 DataCopyExtParams{HC_MULT, HC_MULT * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U},
                 DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
         }
@@ -360,8 +493,8 @@ private:
         DataCopyPad(sRed_, sqGm_[static_cast<int64_t>(tStart)],
             DataCopyExtParams{1U, rCur * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U},
             DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
-        GlobalTensor<float> src = mixGm_[static_cast<int64_t>(tStart) * MIX_HC_ALIGN];
-        const uint32_t srcGapUv = (MIX_HC_ALIGN - HC_MULT) * static_cast<uint32_t>(sizeof(float));
+        GlobalTensor<float> src = mixGm_[static_cast<int64_t>(tStart) * mixPitch_];
+        const uint32_t srcGapUv = (mixPitch_ - HC_MULT) * static_cast<uint32_t>(sizeof(float));
         DataCopyPad(u_, src, DataCopyExtParams{static_cast<uint16_t>(rCur),
             HC_MULT * static_cast<uint32_t>(sizeof(float)), srcGapUv, 0U, 0U},
             DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
@@ -370,7 +503,7 @@ private:
             DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
         for (uint32_t rr = 0U; rr < rCur; ++rr) {
             DataCopyPad(g_[rr * HC_MULT * FLOAT_C0_SIZE],
-                src[static_cast<int64_t>(rr) * MIX_HC_ALIGN + 2 * HC_MULT],
+                src[static_cast<int64_t>(rr) * mixPitch_ + 2 * HC_MULT],
                 DataCopyExtParams{HC_MULT, HC_MULT * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U},
                 DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
         }
@@ -406,9 +539,9 @@ private:
             LocalTensor<float> vDst = (kb == 0U) ? v_ : vStg_;
             LocalTensor<float> gDst = (kb == 0U) ? g_ : gStg_;
             GlobalTensor<float> src = mixGm_[static_cast<int64_t>(kb) * static_cast<int64_t>(mixStride_) +
-                static_cast<int64_t>(tStart) * MIX_HC_ALIGN];
+                static_cast<int64_t>(tStart) * mixPitch_];
             MegaSyncNow<HardEvent::V_MTE2>(EV_V_MTE2);
-            const uint32_t srcGapUv = (MIX_HC_ALIGN - HC_MULT) * static_cast<uint32_t>(sizeof(float));
+            const uint32_t srcGapUv = (mixPitch_ - HC_MULT) * static_cast<uint32_t>(sizeof(float));
             // 4 元素 = 16 B block 的批量搬运：UB 侧每 block 步进 RoundUp32(16) = 32 B，
             // 恰为 u_/v_ 的 [t][8] 行距（门控原型已实测）
             DataCopyPad(uDst, src, DataCopyExtParams{static_cast<uint16_t>(rCur),
@@ -423,7 +556,7 @@ private:
             // 实测不是瓶颈）。
             for (uint32_t rr = 0U; rr < rCur; ++rr) {
                 DataCopyPad(gDst[rr * HC_MULT * FLOAT_C0_SIZE],
-                    src[static_cast<int64_t>(rr) * MIX_HC_ALIGN + 2 * HC_MULT],
+                    src[static_cast<int64_t>(rr) * mixPitch_ + 2 * HC_MULT],
                     DataCopyExtParams{HC_MULT, HC_MULT * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U},
                     DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
             }
@@ -435,6 +568,68 @@ private:
             }
         }
     }
+
+    // ---------------------------------------------------------------
+    // 3'. 快路 K-split 归并的批量版（P18；兼容路径仍用上面的 MergeMix）
+    //
+    // 与 MergeMix 的搬运、累加次序完全相同（K 块升序、逐块 Add），结果逐位不变；改的是同步粒度
+    // 和指令条数。减法实验实测 MergeMix 占 kernel 的 8%~10%（S=64 / 256 / 384 为 5.0 / 11.2 / 12.6 us），
+    // 逐核数据表明成本主要来自向量指令的固定延迟：它每个 K 块发 3 条 Add（共 45 条，每条约
+    // 0.1~0.23 us，与 repeat 数近似线性），还夹着 32 次跨流水等待。本实现：
+    //   ① 全部 K 块的搬运一次性发出、只等一次（搬运条数不变：MTE2 行数实测不是瓶颈）；
+    //   ② 累加在暂存里按整行进行——u / v / g 的 4 个行块在同一行内连续（6 个 32 B 块），一条
+    //      整行 Add 同时累加三个字段，15 条代替 45 条；
+    //   ③ 最后 3 条跨步拷贝把 K 块 0 的行落到 u_ / v_ / g_（源行距 6 个 block）。
+    // 暂存复用 YPass 的 hIn_（见 Init），所以函数末尾排空 V 流水后才允许 h 预取覆盖它。
+    // ---------------------------------------------------------------
+    __aicore__ inline void MergeMixBatched(uint32_t tStart, uint32_t rCur)
+    {
+        const uint32_t numK = tiling_->cubeBlockDimK;
+        const uint32_t srcGapUv = (mixPitch_ - HC_MULT) * static_cast<uint32_t>(sizeof(float));
+        MegaSyncNow<HardEvent::V_MTE2>(EV_V_MTE2);
+        for (uint32_t kb = 0U; kb < numK; ++kb) {
+            LocalTensor<float> row = mixStg_[static_cast<int64_t>(kb) * r_ * MIX_STG_ROW_FLOATS];
+            GlobalTensor<float> src = mixGm_[static_cast<int64_t>(kb) * static_cast<int64_t>(mixStride_) +
+                static_cast<int64_t>(tStart) * mixPitch_];
+            // u / v：每 token 一个 16 B block，UB 侧行距 192 B（RoundUp32(16) + dstStride 5 block），
+            // v 相对 u 偏 1 个 block
+            DataCopyPad(row, src, DataCopyExtParams{static_cast<uint16_t>(rCur),
+                HC_MULT * static_cast<uint32_t>(sizeof(float)), srcGapUv, MIX_STG_ROW_BLOCKS - 1U, 0U},
+                DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
+            DataCopyPad(row[FLOAT_C0_SIZE], src[static_cast<int64_t>(HC_MULT)],
+                DataCopyExtParams{static_cast<uint16_t>(rCur), HC_MULT * static_cast<uint32_t>(sizeof(float)),
+                    srcGapUv, MIX_STG_ROW_BLOCKS - 1U, 0U},
+                DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
+            // g：逐 token 的 HC_MULT 个 16 B block（UB 行距 32 B），同 MergeMix
+            for (uint32_t rr = 0U; rr < rCur; ++rr) {
+                DataCopyPad(row[rr * MIX_STG_ROW_FLOATS + 2U * FLOAT_C0_SIZE],
+                    src[static_cast<int64_t>(rr) * mixPitch_ + 2 * HC_MULT],
+                    DataCopyExtParams{HC_MULT, HC_MULT * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U},
+                    DataCopyPadExtParams<float>{false, 0U, 0U, 0.0F});
+            }
+        }
+        MegaSyncNow<HardEvent::MTE2_V>(EV_MTE2_V);
+        const uint8_t rep = static_cast<uint8_t>(rCur);
+        // 整行累加：一条指令同时加 u、v、g 的全部 6 个块（每块 8 个 lane；每块只有低 4 个 lane 是
+        // 有效数据，高 4 个 lane 是搬运留下的无关值，落位时按 lane 数只取低 4 个，不会被读）。
+        // 注意：本重载的 mask 是「每轮连续参与的 lane 个数」（计数模式），不是位掩码。
+        for (uint32_t kb = 1U; kb < numK; ++kb) {
+            Add(mixStg_, mixStg_, mixStg_[static_cast<int64_t>(kb) * r_ * MIX_STG_ROW_FLOATS],
+                static_cast<uint64_t>(MIX_STG_ROW_FLOATS), rep,
+                BinaryRepeatParams{1U, 1U, 1U, MIX_STG_ROW_BLOCKS, MIX_STG_ROW_BLOCKS, MIX_STG_ROW_BLOCKS});
+        }
+        // 落位：K 块 0 的行（已是全部 K 块之和）拷到 u_ / v_ / g_（u、v 取每块的低 4 lane，g 取 4 个整块）
+        const LocalTensor<float> s0 = mixStg_;
+        Adds(u_, s0, 0.0F, static_cast<uint64_t>(HC_MULT), rep, UnaryRepeatParams{1U, 1U, 1U, MIX_STG_ROW_BLOCKS});
+        Adds(v_, s0[FLOAT_C0_SIZE], 0.0F, static_cast<uint64_t>(HC_MULT), rep,
+            UnaryRepeatParams{1U, 1U, 1U, MIX_STG_ROW_BLOCKS});
+        Adds(g_, s0[2U * FLOAT_C0_SIZE], 0.0F, static_cast<uint64_t>(HC_MULT * FLOAT_C0_SIZE), rep,
+            UnaryRepeatParams{1U, 1U, HC_MULT, MIX_STG_ROW_BLOCKS});
+        // 暂存与 hIn_ 是同一块 UB：YPass 的 h 预取（PrefetchYRows）在首批会跳过 V->MTE2 的 WAR 同步，
+        // 故这里必须先排空本核 V 流水，保证上面的 3 条拷贝读完暂存后，MTE2 才能往 hIn_ 写 h。
+        MegaSyncNow<HardEvent::V_MTE2>(EV_V_MTE2);
+    }
+
 
     // ---------------------------------------------------------------
     // 4. rstd 缩放 + postOut / pre / comb 门控
@@ -499,6 +694,10 @@ private:
         Exp(g_, g_, static_cast<int32_t>(HC_MULT * rCur * FLOAT_C0_SIZE));
         RowNormalize(rCur, false);
         Adds(g_, g_, tiling_->hcEps, static_cast<uint64_t>(HC_MULT), rep4, UnaryRepeatParams{1U, 1U, 1U, 1U});
+        if ((rCur >= kTiledMinRows) && TiledFits(rCur)) {
+            SinkhornTiled(rCur, iters);
+            return;
+        }
         ColNormalize(rCur);
         for (int64_t it = 0; it < iters - 1; ++it) {
             RowNormalize(rCur, true);
@@ -515,25 +714,223 @@ private:
             Adds(scal_, scal_, tiling_->hcEps, static_cast<int32_t>(cnt4));
         }
         Brcb(b4r_, scal_, static_cast<uint8_t>(CeilDivU(cnt4, FLOAT_C0_SIZE)), BrcbRepeatParams{1U, 8U});
-        Div(g_, g_, b4r_, static_cast<uint64_t>(HC_MULT), rep4, BinaryRepeatParams{1U, 1U, 1U, 1U, 1U, 1U});
+        // P34：g_ 的行块 (t,i) 是一个 32 B 块，只用 lane 0..3。原来一个 repeat 只处理一个行块（4r 个 repeat，
+        // 每个 repeat 的 64 个 lane 里只有 4 个有效）。本平台的向量指令按 repeat 计费（每条约 15 ns 加每个
+        // repeat 的增量，实测见 a3_compare REPORT §10.29），改成 8 个行块一个窗口后只要 ceil(4r/8) 个 repeat。
+        // 有效 lane 上的运算与次序不变；lane 4..7 是无用值（Exp 之后本来就不是有效数据），读取时都按 lane 掩码。
+        Div(g_, g_, b4r_, static_cast<uint64_t>(FLOAT_C0_SIZE * FLOAT_C0_SIZE),
+            static_cast<uint8_t>(CeilDivU(cnt4, FLOAT_C0_SIZE)),
+            BinaryRepeatParams{1U, 1U, 1U, FLOAT_C0_SIZE, FLOAT_C0_SIZE, FLOAT_C0_SIZE});
     }
 
     __aicore__ inline void ColNormalize(uint32_t rCur)
     {
         const uint8_t rep = static_cast<uint8_t>(rCur);
-        // P7：列和改为两两归并（a=g0+g1, b=g2+g3, col=a+b），把关键路径由 4 级降到 2 级；
+        // P7：列和改为两两归并（a=g0+g1, b=g2+g3, col=a+b)，把关键路径由 4 级降到 2 级；
         // b4r_ 在本阶段空闲（上一轮 Div 已消费、下一轮 RowNormalize 的 Brcb 才重写）故作临时。
-        Add(b4r_, g_, g_[FLOAT_C0_SIZE], static_cast<uint64_t>(HC_MULT), rep,
-            BinaryRepeatParams{1U, 1U, 1U, 1U, HC_MULT, HC_MULT});
-        Add(col_, g_[2 * FLOAT_C0_SIZE], g_[3 * FLOAT_C0_SIZE], static_cast<uint64_t>(HC_MULT), rep,
-            BinaryRepeatParams{1U, 1U, 1U, 1U, HC_MULT, HC_MULT});
-        Add(col_, col_, b4r_, static_cast<uint64_t>(HC_MULT), rep,
-            BinaryRepeatParams{1U, 1U, 1U, 1U, 1U, 1U});
-        Adds(col_, col_, tiling_->hcEps, static_cast<uint64_t>(HC_MULT), rep, UnaryRepeatParams{1U, 1U, 1U, 1U});
-        for (uint32_t i = 0U; i < HC_MULT; ++i) {
-            Div(g_[i * FLOAT_C0_SIZE], g_[i * FLOAT_C0_SIZE], col_, static_cast<uint64_t>(HC_MULT), rep,
-                BinaryRepeatParams{1U, 1U, 1U, HC_MULT, HC_MULT, 1U});
+        // P34：三条加法同样改成 8 个行块一个窗口（各 ceil(4r/8) 个 repeat）。逐块算出的是 g[k]+g[k+1]、
+        // g[k+2]+g[k+3] 与二者之和；只有每个 token 的第 0 行块（块 4t）正好是它四个行块的和，其余块是无用值。
+        // 所以真列和落在 col_ 的块 4t：下面的 eps 与四个 Div 按 4 个块的 repeat 步长取数。
+        const uint8_t repW = static_cast<uint8_t>(CeilDivU(HC_MULT * rCur, FLOAT_C0_SIZE));
+        Add(b4r_, g_, g_[FLOAT_C0_SIZE], static_cast<uint64_t>(FLOAT_C0_SIZE * FLOAT_C0_SIZE), repW,
+            BinaryRepeatParams{1U, 1U, 1U, FLOAT_C0_SIZE, FLOAT_C0_SIZE, FLOAT_C0_SIZE});
+        Add(col_, g_[2 * FLOAT_C0_SIZE], g_[3 * FLOAT_C0_SIZE], static_cast<uint64_t>(FLOAT_C0_SIZE * FLOAT_C0_SIZE),
+            repW, BinaryRepeatParams{1U, 1U, 1U, FLOAT_C0_SIZE, FLOAT_C0_SIZE, FLOAT_C0_SIZE});
+        Add(col_, col_, b4r_, static_cast<uint64_t>(FLOAT_C0_SIZE * FLOAT_C0_SIZE), repW,
+            BinaryRepeatParams{1U, 1U, 1U, FLOAT_C0_SIZE, FLOAT_C0_SIZE, FLOAT_C0_SIZE});
+        Adds(col_, col_, tiling_->hcEps, static_cast<uint64_t>(HC_MULT), rep,
+            UnaryRepeatParams{1U, 1U, HC_MULT, HC_MULT});
+        if (rCur < 5U) {
+            for (uint32_t i = 0U; i < HC_MULT; ++i) {
+                Div(g_[i * FLOAT_C0_SIZE], g_[i * FLOAT_C0_SIZE], col_, static_cast<uint64_t>(HC_MULT), rep,
+                    BinaryRepeatParams{1U, 1U, 1U, HC_MULT, HC_MULT, HC_MULT});
+            }
+        } else {
+            // P34：行数较多时，把块 4t 的列和（已加 eps）原地复制到同一 token 的另外三个行块
+            //（块 4t+i，与源块 4t 不重叠），再用一条 64-lane 窗口的 Div 一次除完四个行块：
+            // 四条 Div 的 4r 个 repeat 换成三条廉价拷贝的 3r 个 repeat 加 ceil(4r/8) 个 Div repeat。
+            for (uint32_t i = 1U; i < HC_MULT; ++i) {
+                Adds(col_[i * FLOAT_C0_SIZE], col_, 0.0F, static_cast<uint64_t>(HC_MULT), rep,
+                    UnaryRepeatParams{1U, 1U, HC_MULT, HC_MULT});
+            }
+            Div(g_, g_, col_, static_cast<uint64_t>(FLOAT_C0_SIZE * FLOAT_C0_SIZE), repW,
+                BinaryRepeatParams{1U, 1U, 1U, FLOAT_C0_SIZE, FLOAT_C0_SIZE, FLOAT_C0_SIZE});
         }
+    }
+
+    // ---------------------------------------------------------------
+    // 5'. Sinkhorn 的迭代在 token-in-lane 布局里做
+    //
+    // 进入时 g_ 已完成行最大值、Exp、首次行归一化与 eps（token-major，与原来相同）。这里用 32 位的
+    // NCHW-conv 转置指令（scatter_vnchwconv_b32）把 g_ 转成 GT：32 B 行 (i, s, j) = 8i + 4s + j，行内第 t 个
+    // lane 是 g[token 8s + t][i][j]（16 个 token 一组，s 是组内半组）。于是行和（对 j）与列和（对 i）都是
+    // 跨行的 lane-wise 加法，每次迭代 10 条指令、repeat 数只与组数有关。原来 token-major 布局里行和要用
+    // WholeReduceSum，每个行块一个 repeat（4 x rCur 个），是 Sinkhorn 在行数多时的主要开销。
+    // 转置指令的语义（实测）：16 个源行各取 8 个 float（32 B），输出 16 行各 8 个 float，输出行 2c + s 的内容是
+    // [源行 8s + k][c]（k = 0..7）。转入时源行是 token 的行块 (t, i)（4 拍，i = 0..3），c 是值下标 j；
+    // 转出时源行 4i + j' 是 GT 的行 (i, s0, j')，c 是 token 在半组内的序号，所以输出行 2c 是该 token
+    // (i = 0, 1) 的 8 个值、2c + 1 是 (i = 2, 3) 的 8 个值，直接落成紧凑的 [token][16 float]（每 token 64 B），
+    // WriteOutputs 从这里写 combOut。
+    // 数值：行和 (x2 + x3) + (x0 + x1) 与 WholeReduceSum 的结果逐位相同，列和 (g0 + g1) + (g2 + g3) 与原来的
+    // 窗口加法逐位相同，eps 都在求和之后单独加：四个输出逐位不变（a3_compare REPORT §10.31）。
+    // 暂存区在 y32_（YPass 之前空闲，YPass 的第一条 Mul 会整体改写），UB 模型不变；TiledFits 保证放得下。
+    // 按 32 B 行（ns = 组数，每行 8 个 lane）：GT 32 x ns，RS 32 x ns，Tb 32 x ns，CS 8 x ns，CS4 32 x ns，
+    // OUT 32 x ns，共 168 x ns 行（ns = 1 时 1344 个 float）。转入的 32 个无效输出行落到 RS 区（第一次
+    // 行归一化之前空闲；整组模式下每拍 8 行、4 拍互不重叠），转出的无效行（至多 2 x (16 x ns - rCur) 行）
+    // 落到 Tb 区（循环结束后空闲）。
+    // ---------------------------------------------------------------
+    __aicore__ inline void BuildTiledLists(uint32_t rCur)
+    {
+        const uint32_t ns = CeilDiv(rCur, 16U);
+        LocalTensor<float> GT = y32_[0];
+        LocalTensor<float> out = y32_[8U * 136U * ns];
+        // 无效输出行落到循环前后都空闲的暂存区（RS 在第一次行归一化前、Tb 在循环结束后空闲），不另占空间
+        LocalTensor<float> junkIn = y32_[8U * 32U * ns];
+        LocalTensor<float> junkOut = y32_[8U * 64U * ns];
+        for (uint32_t k = 0U; k < ns; ++k) {
+            // 转入：16 个源行 = (token 16k + t, 行块 i = 0)，第 r 拍是同一 token 的行块 i = r。
+            // 输出行 2j + s（j = 源 lane 即值下标，s = token 半组）落到 GT 的行 8i + 4s + j；
+            // 源 lane 4..7 是无用值，输出行 8..15 指到无效区（每拍 8 行，互不重叠）。
+            for (uint32_t t = 0U; t < 16U; ++t) {
+                const uint32_t tok = 16U * k + t;
+                trInSrc_[k][t] = (__ubuf__ float*) g_[(tok < rCur ? tok : 0U) * HC_MULT * FLOAT_C0_SIZE].GetPhyAddr();
+            }
+            for (uint32_t j = 0U; j < HC_MULT; ++j) {
+                trInDst_[k][2U * j] = (__ubuf__ float*) GT[(32U * k + j) * FLOAT_C0_SIZE].GetPhyAddr();
+                trInDst_[k][2U * j + 1U] = (__ubuf__ float*) GT[(32U * k + 4U + j) * FLOAT_C0_SIZE].GetPhyAddr();
+            }
+            for (uint32_t m = 0U; m < 8U; ++m) {
+                trInDst_[k][8U + m] = (__ubuf__ float*) junkIn[(8U * m) * FLOAT_C0_SIZE].GetPhyAddr();
+            }
+            // 转出（每个 token 半组一次调用）：源行 4i + j' 是 GT 的行 (i, s0, j') = 8i + 4s0 + j'；
+            // 输出行 2c = [源行 0..7][token c] = (i = 0, 1) 的 8 个值，2c + 1 = (i = 2, 3) 的 8 个值，
+            // 依次是紧凑行 out[token 16k + 8s0 + c] 的前后 32 B。超出本批行数的 token 落到无效区。
+            for (uint32_t h = 0U; h < 2U; ++h) {
+                for (uint32_t i = 0U; i < HC_MULT; ++i) {
+                    for (uint32_t j = 0U; j < HC_MULT; ++j) {
+                        trOutSrc_[k][h][i * HC_MULT + j] =
+                            (__ubuf__ float*) GT[(32U * k + 8U * i + 4U * h + j) * FLOAT_C0_SIZE].GetPhyAddr();
+                    }
+                }
+                for (uint32_t c = 0U; c < 8U; ++c) {
+                    const uint32_t tok = 16U * k + 8U * h + c;
+                    if (tok < rCur) {
+                        trOutDst_[k][h][2U * c] = (__ubuf__ float*) out[tok * 16U].GetPhyAddr();
+                        trOutDst_[k][h][2U * c + 1U] = (__ubuf__ float*) out[tok * 16U + 8U].GetPhyAddr();
+                    } else {
+                        trOutDst_[k][h][2U * c] =
+                            (__ubuf__ float*) junkOut[((2U * k + h) * 16U + 2U * c) * FLOAT_C0_SIZE].GetPhyAddr();
+                        trOutDst_[k][h][2U * c + 1U] =
+                            (__ubuf__ float*) junkOut[((2U * k + h) * 16U + 2U * c + 1U) * FLOAT_C0_SIZE].GetPhyAddr();
+                    }
+                }
+            }
+        }
+        tiledRows_ = rCur;
+    }
+
+    // 行归一化（整组）：q = 2i + s（每组 8 个），GT 行 4q + j
+    __aicore__ inline void RowNormalizeT(LocalTensor<float>& GT, LocalTensor<float>& RS, LocalTensor<float>& Tb,
+        uint32_t repQ)
+    {
+        const uint64_t m8 = 8U;
+        const uint64_t m32 = 32U;
+        const uint8_t rep = static_cast<uint8_t>(repQ);
+        Add(Tb, GT, GT[8], m8, rep, BinaryRepeatParams{1U, 1U, 1U, 4U, 4U, 4U});
+        Add(RS, GT[16], GT[24], m8, rep, BinaryRepeatParams{1U, 1U, 1U, 4U, 4U, 4U});
+        Add(RS, RS, Tb, m8, rep, BinaryRepeatParams{1U, 1U, 1U, 4U, 4U, 4U});
+        Adds(RS, RS, tiling_->hcEps, m8, rep, UnaryRepeatParams{1U, 1U, 4U, 4U});
+        // 每 q 的 4 行（j = 0..3，共 32 个 lane）除以 RS 的第 q 行（块内步长 0：4 个块读同一行）
+        Div(GT, GT, RS, m32, rep, BinaryRepeatParams{1U, 1U, 0U, 4U, 4U, 4U});
+    }
+
+    // 行归一化（只用前半组，批行数不超过 8 时）：q = i，GT 行 8i + j
+    __aicore__ inline void RowNormalizeH(LocalTensor<float>& GT, LocalTensor<float>& RS, LocalTensor<float>& Tb)
+    {
+        const uint64_t m8 = 8U;
+        const uint64_t m32 = 32U;
+        const BinaryRepeatParams st{1U, 1U, 1U, 8U, 8U, 8U};
+        Add(Tb, GT, GT[8], m8, 4U, st);
+        Add(RS, GT[16], GT[24], m8, 4U, st);
+        Add(RS, RS, Tb, m8, 4U, st);
+        Adds(RS, RS, tiling_->hcEps, m8, 4U, UnaryRepeatParams{1U, 1U, 8U, 8U});
+        Div(GT, GT, RS, m32, 4U, BinaryRepeatParams{1U, 1U, 0U, 8U, 8U, 8U});
+    }
+
+    // 列归一化（整组）：p = 4s + j（每组 8 行），GT 行 8i + p；CS4 的行 8i + p 直接是「(g0 + g1) + (g2 + g3)」
+    __aicore__ inline void ColNormalizeT(LocalTensor<float>& GT, LocalTensor<float>& CS, LocalTensor<float>& Tb,
+        LocalTensor<float>& CS4, uint32_t ns)
+    {
+        const uint64_t m64 = 64U;
+        const uint64_t m32 = 32U;
+        const uint8_t repS = static_cast<uint8_t>(ns);
+        Add(CS, GT, GT[64], m64, repS, BinaryRepeatParams{1U, 1U, 1U, 8U, 32U, 32U});
+        Add(Tb, GT[128], GT[192], m64, repS, BinaryRepeatParams{1U, 1U, 1U, 8U, 32U, 32U});
+        // 两组部分和相加，并写到 CS4 的 4 个 i 位置（每组一次调用，4 拍）
+        for (uint32_t k = 0U; k < ns; ++k) {
+            Add(CS4[256U * k], CS[64U * k], Tb[64U * k], m64, 4U, BinaryRepeatParams{1U, 1U, 1U, 8U, 0U, 0U});
+        }
+        Adds(CS4, CS4, tiling_->hcEps, m64, static_cast<uint8_t>(4U * ns), UnaryRepeatParams{1U, 1U, 8U, 8U});
+        Div(GT, GT, CS4, m32, static_cast<uint8_t>(8U * ns), BinaryRepeatParams{1U, 1U, 1U, 4U, 4U, 4U});
+    }
+
+    // 列归一化（只用前半组）：p = j（4 行），GT 行 8i + j；CS4 的行 8i + j 是全部 4 个 i 的和
+    __aicore__ inline void ColNormalizeH(LocalTensor<float>& GT, LocalTensor<float>& CS, LocalTensor<float>& Tb,
+        LocalTensor<float>& CS4)
+    {
+        const uint64_t m32 = 32U;
+        Add(CS, GT, GT[64], m32, 2U, BinaryRepeatParams{1U, 1U, 1U, 4U, 16U, 16U});
+        Add(Tb, GT[128], GT[192], m32, 1U, BinaryRepeatParams{1U, 1U, 1U, 4U, 16U, 16U});
+        Add(CS4, CS, Tb, m32, 4U, BinaryRepeatParams{1U, 1U, 1U, 8U, 0U, 0U});
+        Adds(CS4, CS4, tiling_->hcEps, m32, 4U, UnaryRepeatParams{1U, 1U, 8U, 8U});
+        Div(GT, GT, CS4, m32, 4U, BinaryRepeatParams{1U, 1U, 1U, 8U, 8U, 8U});
+    }
+
+    __aicore__ inline void SinkhornTiled(uint32_t rCur, int64_t iters)
+    {
+        if (tiledRows_ != rCur) {
+            BuildTiledLists(rCur);
+        }
+        const uint32_t ns = CeilDiv(rCur, 16U);
+        const bool half = rCur <= 8U; // 只有一个半组有数据
+        LocalTensor<float> GT = y32_[0];
+        LocalTensor<float> RS = y32_[8U * 32U * ns];
+        LocalTensor<float> Tb = y32_[8U * 64U * ns];
+        LocalTensor<float> CS = y32_[8U * 96U * ns];
+        LocalTensor<float> CS4 = y32_[8U * 104U * ns];
+        TransDataTo5HDParams pIn;
+        pIn.repeatTimes = 4U;
+        pIn.dstRepStride = 8U;
+        pIn.srcRepStride = 1U;
+        for (uint32_t k = 0U; k < ns; ++k) {
+            TransDataTo5HDImpl<float>(trInDst_[k], trInSrc_[k], pIn);
+        }
+        if (half) {
+            ColNormalizeH(GT, CS, Tb, CS4);
+            for (int64_t it = 1; it < iters; ++it) {
+                RowNormalizeH(GT, RS, Tb);
+                ColNormalizeH(GT, CS, Tb, CS4);
+            }
+        } else {
+            ColNormalizeT(GT, CS, Tb, CS4, ns);
+            for (int64_t it = 1; it < iters; ++it) {
+                RowNormalizeT(GT, RS, Tb, 8U * ns);
+                ColNormalizeT(GT, CS, Tb, CS4, ns);
+            }
+        }
+        TransDataTo5HDParams pOut;
+        pOut.repeatTimes = 1U;
+        pOut.dstRepStride = 0U;
+        pOut.srcRepStride = 0U;
+        for (uint32_t k = 0U; k < ns; ++k) {
+            for (uint32_t h = 0U; h < 2U; ++h) {
+                if (16U * k + 8U * h < rCur) {
+                    TransDataTo5HDImpl<float>(trOutDst_[k][h], trOutSrc_[k][h], pOut);
+                }
+            }
+        }
+        tiledOut_ = y32_[8U * 136U * ns]; // 紧凑的 [token][16 float]
+        tiled_ = true;
     }
 
     // ---------------------------------------------------------------
@@ -544,14 +941,25 @@ private:
         MegaSyncNow<HardEvent::V_MTE3>(EV_V_MTE3);
         DataCopyPad(postOutGm_[static_cast<int64_t>(tStart) * HC_MULT], po_,
             DataCopyExtParams{static_cast<uint16_t>(rCur), HC_MULT * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U});
-        DataCopyPad(combOutGm_[static_cast<int64_t>(tStart) * HC_MULT * HC_MULT], g_,
-            DataCopyExtParams{static_cast<uint16_t>(HC_MULT * rCur), HC_MULT * static_cast<uint32_t>(sizeof(float)),
-                0U, 0U, 0U});
+        const bool fromTiled = tiled_;
+        if (fromTiled) {
+            // token-in-lane Sinkhorn：结果在紧凑的 [token][16 float] 缓冲里（每行 64 B）。这块缓冲在 y32_ 里，
+            // 而随后的 YPass 第一条指令就整体改写 y32_：最后一批也必须等这次搬出读完（见函数末尾）。
+            DataCopyPad(combOutGm_[static_cast<int64_t>(tStart) * HC_MULT * HC_MULT], tiledOut_,
+                DataCopyExtParams{static_cast<uint16_t>(rCur),
+                    HC_MULT * HC_MULT * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U});
+            tiled_ = false;
+        } else {
+            DataCopyPad(combOutGm_[static_cast<int64_t>(tStart) * HC_MULT * HC_MULT], g_,
+                DataCopyExtParams{static_cast<uint16_t>(HC_MULT * rCur),
+                    HC_MULT * static_cast<uint32_t>(sizeof(float)), 0U, 0U, 0U});
+        }
         // MTE3_V 的 Set+Wait 已保证两次出搬完成；下一 batch 的 MTE2 写 u_/v_/g_ 在其后
         // 发射即可，无需再补 MTE3_MTE2（P7 去掉冗余同步）。
         // 本批是最后一批时，之后没有任何 V 计算会覆盖 po_/g_，无需在此等待 MTE3 完成；
-        // 内核退出由硬件排空 MTE3（标准写回模式）。
-        if (!isLastBatch) {
+        // 内核退出由硬件排空 MTE3（标准写回模式）。combOut 取自 y32_（token-in-lane Sinkhorn）时除外：
+        // 紧接着的 YPass 会整体改写 y32_。
+        if ((!isLastBatch) || fromTiled) {
             MegaSyncNow<HardEvent::MTE3_V>(EV_MTE3_V);
         }
     }
@@ -588,6 +996,24 @@ private:
         }
     }
 
+    // P35：第 rr 行、第 i 路在整个列块上的累加——一条指令带 dLen/64 个 repeat（每个 repeat 8 个 32 B 块）。
+    // AccumYSlice 是每个 64 列切片一条指令、带 rCur 个 repeat；行数少而列块宽时（K-split 形状 R=2~8、
+    // Df=512~1024）每条指令的固定开销占大头，改为每行一条。寻址与逐切片版本逐元素相同：
+    // y 的行距 df、h 的行距 inPitch、bPre 的行距 HC_MULT*2 个块。
+    __aicore__ inline void AccumYRow(uint32_t rr, uint32_t slices, uint32_t i, uint32_t inPitch)
+    {
+        LocalTensor<float> yRow = y32_[static_cast<int64_t>(rr) * df_];
+        LocalTensor<float> hRow = h32_[static_cast<int64_t>(rr) * inPitch];
+        LocalTensor<float> bp = bPre_[static_cast<int64_t>(rr) * HC_MULT * FLOAT_C0_SIZE * 2U + i * FLOAT_C0_SIZE];
+        const uint8_t repU8 = static_cast<uint8_t>(slices);
+        if (i == 0U) {
+            Mul(yRow, hRow, bp, static_cast<uint64_t>(64U), repU8, BinaryRepeatParams{1U, 1U, 0U, 8U, 8U, 0U});
+        } else {
+            MulAddDst(yRow, hRow, bp, static_cast<uint64_t>(64U), repU8,
+                BinaryRepeatParams{1U, 1U, 0U, 8U, 8U, 0U});
+        }
+    }
+
     // y 行写出（UB->GM）
     // ⚠ UB->GM 的批量搬运在 blockLen < 32 B（行内不足一个 block）时不可靠：实测只有首个 row
     //   落到 GM，其余 row 被丢弃（L1_367/L1_417：d=33/65 且 s>=49 时 y 的最后一个 d 元素
@@ -597,12 +1023,17 @@ private:
     {
         const uint32_t d = tiling_->d;
         if (dLenBytes >= BLOCK_BYTES) {
-            // 注：本平台（CANN 9.1.0 / DAV_2201）UB->GM 的 srcStride 实测按字节解释：
-            // d=1536（尾块 dLen=512、gap=1024 B）边界用例的 y 全部列 bad=0；若按 32 B block
-            // 解释，rCur>=2 时会从 UB 之外读取。ISSUE-011 #5 记录了与官方文档口径的差异。
+            // 注（更正上游“按字节解释”的结论，A3/DAV_2201 实测）：UB->GM 的 srcStride 单位是 32 B block，
+            // 即与官方文档一致；UB 侧相邻行的起点 = RoundUp32(blockLen) + srcStride * 32 B。原实现把
+            // df_*sizeof(T) - RoundUp32(dLenBytes) 这个**字节**差值直接传入，硬件按 block 解释。
+            // 此前的边界用例无法区分两种单位：d=1536（尾块 512 元素、gap=1024 B）时 1024 B 恰为 32 个
+            // block，rCur=1 时又根本不用到步长。实测 d=1000/Df=512（尾块 488 元素、gap=32 B）时
+            // y_out[1,512+j] == y_out[1,496+j]（第 2 行的源地址偏了 32*32 B = 1024 B，先读到 yOut_ 行尾
+            // 的 16 个陈旧元素，随后越界），d=2600 时越界读 UB 触发 aicore exception。按 block 传后行距
+            // 恒为 df_*sizeof(T)；dLen == df_（步长 0）、rCur == 1、gap == 1024 B 三种情形与原实现等价。
             DataCopyPad(yGm_[static_cast<int64_t>(tStart) * d + static_cast<int64_t>(dLo)], yOutP,
                 DataCopyExtParams{static_cast<uint16_t>(rCur), dLenBytes,
-                    static_cast<uint32_t>(df_ * sizeof(T)) - RoundUp32Of(dLenBytes),
+                    static_cast<uint32_t>(df_ * sizeof(T) - RoundUp32Of(dLenBytes)) / BLOCK_BYTES,
                     (d - dLen) * static_cast<uint32_t>(sizeof(T)), 0U});
         } else {
             for (uint32_t rr = 0U; rr < rCur; ++rr) {
@@ -625,7 +1056,15 @@ private:
         }
         for (uint32_t i = 0U; i < HC_MULT; ++i) {
             CopyHRows(tStart, rCur, i, 0U, dLen, i * rCur * inPitch);
+            SetFlag<HardEvent::MTE2_V>(PlaneEvent(i)); // P25：各平面单独置信用，YPass 逐平面等齐
         }
+    }
+
+    // P25
+    __aicore__ inline static int32_t PlaneEvent(uint32_t i)
+    {
+        return (i == 0U) ? EV_MTE2_V_PLANE0 : ((i == 1U) ? EV_MTE2_V_PLANE1 :
+            ((i == 2U) ? EV_MTE2_V_PLANE2 : EV_MTE2_V_PLANE3));
     }
 
     __aicore__ inline void YPass(uint32_t tStart, uint32_t rCur, bool yPrefetched, bool isFirstBatch)
@@ -638,23 +1077,41 @@ private:
             const uint32_t dLen = MinU(df_, d - dLo);
             const uint32_t inPitch = RoundUp16(dLen);
             const uint32_t srcRepH = inPitch / FLOAT_C0_SIZE;
+            // P35：列块是 64 的整数倍、且切片数多于行数时，累加改成每行一条指令（见 AccumYRow）；
+            // 行数不少于切片数的形状指令条数不会变少，保持逐切片发射。
+            const bool rowMajor = ((dLen % 64U) == 0U) && ((dLen / 64U) > rCur);
             const uint32_t dLenBytes = dLen * static_cast<uint32_t>(sizeof(T));
             if (fastH_) {
-                // P2：本 dc 分块的 4 路 hc 行先各自异步搬入（互不等待，目标为 hIn 内 4 段
-                // 紧凑区 [i][t][inPitch]），随后一次等齐；阻塞式 DMA 同步由 4 组降到 1 组。
-                // P7：dc=0 且已预取时跳过搬入，只等齐。
-                if (!(yPrefetched && (dc == 0U))) {
+                // hIn 内 4 段紧凑区 [i][t][inPitch]（P2）；dc=0 的 4 路搬入已由 PrefetchYRows 提前发出（P7）。
+                // P25：下一 dc 分块的各平面搬入提前到「本分块该平面 Cast 之后」发射（hIn_ 第 i 平面自此空闲），
+                // MTE2 延迟被后续平面的 Cast/累加覆盖；dc=0 的搬入已由 PrefetchYRows 发出。
+                const uint32_t nextDLen = (dc + 1U < dcNum) ? MinU(df_, d - (dc + 1U) * df_) : 0U;
+                const uint32_t nextPitch = RoundUp16(nextDLen);
+                if ((dc == 0U) && (!yPrefetched)) {
+                    // 快路下调用方恒为已预取；保留原路径以防被其它调用点复用
                     MegaSyncNow<HardEvent::V_MTE2>(EV_V_MTE2);
                     for (uint32_t i = 0U; i < HC_MULT; ++i) {
                         CopyHRows(tStart, rCur, i, dLo, dLen, i * rCur * inPitch);
+                        SetFlag<HardEvent::MTE2_V>(PlaneEvent(i));
                     }
                 }
-                MegaSyncNow<HardEvent::MTE2_V>(EV_MTE2_V);
                 for (uint32_t i = 0U; i < HC_MULT; ++i) {
+                    WaitFlag<HardEvent::MTE2_V>(PlaneEvent(i));
                     Cast(h32_, hIn_[static_cast<int64_t>(i * rCur * inPitch)], RoundMode::CAST_NONE,
                         static_cast<int32_t>(rCur * inPitch));
-                    for (uint32_t off = 0U; off < dLen; off += 64U) {
-                        AccumYSlice(off, MinU(64U, dLen - off), i, rCur, srcRepY, srcRepH);
+                    if (nextDLen > 0U) {
+                        MegaSyncNow<HardEvent::V_MTE2>(EV_V_MTE2);
+                        CopyHRows(tStart, rCur, i, dLo + df_, nextDLen, i * rCur * nextPitch);
+                        SetFlag<HardEvent::MTE2_V>(PlaneEvent(i));
+                    }
+                    if (rowMajor) {
+                        for (uint32_t rr = 0U; rr < rCur; ++rr) {
+                            AccumYRow(rr, dLen / 64U, i, inPitch);
+                        }
+                    } else {
+                        for (uint32_t off = 0U; off < dLen; off += 64U) {
+                            AccumYSlice(off, MinU(64U, dLen - off), i, rCur, srcRepY, srcRepH);
+                        }
                     }
                 }
             } else {
@@ -692,6 +1149,7 @@ private:
     uint32_t k_ = 0U;
     bool fastH_ = false; // T 为 16 bit（BF16 快路）：hIn 按 4 路 hc 行合并缓冲
     bool preAicDone_ = false; // P7：本批 sq/rstd 已在 AIC 信用等待前完成
+    uint32_t mixPitch_ = MIX_HC_ALIGN; // P23：wsMix 行 pitch（float），来自 tiling->mixHcAlign
     uint32_t mixStride_ = 0U;
     float scaleU_ = 0.0F;
     float scaleV_ = 0.0F;
@@ -702,6 +1160,9 @@ private:
     GlobalTensor<float> postOutGm_;
     GlobalTensor<float> combOutGm_;
     GlobalTensor<float> mixGm_;
+    GlobalTensor<float> gramGm_; // P0: 本 AIV 配对 AIC 的 Gram ring
+    bool gramMode_ = false;
+    uint32_t gramSlot_ = 0U; // P0: 本批消费的 ring 槽号
     GlobalTensor<float> sqGm_; // 快路每 token 平方和（wsSquareSum 段，紧凑布局）
 
     TBuf<TPosition::VECCALC> hInBuf_;
@@ -726,6 +1187,7 @@ private:
     TBuf<TPosition::VECCALC> onesBuf_;
     TBuf<TPosition::VECCALC> hcScaleBuf_;
     TBuf<TPosition::VECCALC> betaCBuf_;
+    TBuf<TPosition::VECCALC> gramRowsBuf_; // P0: 对角抽取 scratch
 
     LocalTensor<T> hIn_;
     LocalTensor<float> h32_;
@@ -748,9 +1210,36 @@ private:
     LocalTensor<float> b4r_;
     LocalTensor<float> ones_;
     LocalTensor<float> hcScale_;
+    LocalTensor<float> gramRows_; // P0: 对角抽取 scratch
     LocalTensor<float> betaU_;
     LocalTensor<float> betaV_;
     LocalTensor<float> betaC_;
+    // P18：K-split 归并的暂存 [kb][t][48 float] = 每 token 6 个 32 B 块（u、v、g 的 4 行）。
+    // mixK_ > 1：使用批量版归并，暂存复用 hIn_（不另分配）；mixK_ == 0：该形状放不下，退回 MergeMix。
+    static constexpr uint32_t kTiledMinRows = 2U; // token-in-lane Sinkhorn 的最小批行数
+    static constexpr uint32_t MIX_STG_ROW_FLOATS = 6U * FLOAT_C0_SIZE;
+    static constexpr uint32_t MIX_STG_ROW_BLOCKS = MIX_STG_ROW_FLOATS / FLOAT_C0_SIZE; // 6：行距（32 B block）
+    uint32_t mixK_ = 0U;
+    // token-in-lane Sinkhorn 的转置地址表（UB 指针；按批行数建一次，行数变化时重建）
+    __ubuf__ float* trInSrc_[2][16];
+    __ubuf__ float* trInDst_[2][16];
+    __ubuf__ float* trOutSrc_[2][2][16];
+    __ubuf__ float* trOutDst_[2][2][16];
+    uint32_t tiledRows_ = 0U;
+    bool tiled_ = false; // 本批的 Sinkhorn 走了 token-in-lane 路径
+    LocalTensor<float> tiledOut_;
+
+public:
+    // token-in-lane Sinkhorn 的暂存区（见 SinkhornTiled）要放进 y32_（r x Df 个 float，8 个一行）：
+    // ns 组共 168 x ns 行。
+    __aicore__ inline bool TiledFits(uint32_t rCur) const
+    {
+        const uint32_t ns = CeilDiv(rCur, 16U);
+        return (rCur <= 32U) && ((r_ * df_) >= (168U * ns) * FLOAT_C0_SIZE);
+    }
+
+private:
+    LocalTensor<float> mixStg_;
 };
 
 } // namespace MegaMhc

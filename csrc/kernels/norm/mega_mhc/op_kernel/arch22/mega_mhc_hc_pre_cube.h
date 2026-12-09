@@ -54,10 +54,19 @@ public:
     // fnA / fnB / aSrc 的语义随 AT 变化（见文件头）：
     //   AT = float      : fnA = hcFn(FP32)，fnB 未用，aSrc = wsHq staging
     //   AT = bfloat16_t : fnA = hcFn 的 hi，fnB = hcFn 的 lo，aSrc = BF16 h
-    __aicore__ inline void Init(GM_ADDR fnA, GM_ADDR fnB, GM_ADDR aSrc, GM_ADDR wsMix,
+    __aicore__ inline void Init(GM_ADDR fnA, GM_ADDR fnB, GM_ADDR aSrc, GM_ADDR wsMix, GM_ADDR wsGram,
         const MegaMhcTilingData* tiling, TPipe* pipe)
     {
         tiling_ = tiling;
+        gramMode_ = (tiling->reserved1 != 0U); // P0: 平方和 Gram
+        kSplit_ = (tiling->cubeBlockDimK > 1U); // P17: K-split 下不使用物理配对的 8/9 号信用
+        gramAligned_ = static_cast<uint32_t>(CeilAlignU(tiling->mL1Size, BLOCK_CUBE));
+        if constexpr (sizeof(AT) == 2U) {
+            const uint32_t kStepMax = (gramAligned_ <= kL0RowsWide) ? kL0Step :
+                ((gramAligned_ <= kL0RowsMid) ? kL0StepMid : kL0StepNarrow);
+            gramElems_ = gramAligned_ * kStepMax;
+            gramGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wsGram));
+        }
         fnHiGm_.SetGlobalBuffer(reinterpret_cast<__gm__ AT*>(fnA));
         if constexpr (sizeof(AT) == 2U) {
             fnLoGm_.SetGlobalBuffer(reinterpret_cast<__gm__ AT*>(fnB));
@@ -78,8 +87,12 @@ public:
         l0a_ = l0aBuf.Get<AT>();
 
         TBuf<TPosition::B2> l0bBuf;
-        pipe->InitBuffer(l0bBuf, 2U * L0AB_BUF_OFFSET * static_cast<uint32_t>(sizeof(AT)));
+        const uint32_t gramExtra = (gramMode_ && (sizeof(AT) == 2U)) ? gramElems_ : 0U;
+        pipe->InitBuffer(l0bBuf, (2U * L0AB_BUF_OFFSET + gramExtra) * static_cast<uint32_t>(sizeof(AT)));
         l0b_ = l0bBuf.Get<AT>();
+        if constexpr (sizeof(AT) == 2U) {
+            l0bGram_ = l0b_[2U * L0AB_BUF_OFFSET];
+        }
 
         TBuf<TPosition::CO1> l0cBuf;
         pipe->InitBuffer(l0cBuf, L0C_ALLOC_BYTES);
@@ -125,7 +138,10 @@ public:
                 } else {
                     // 8 号 flag（快路，逐 tile）：AIV 每 tile 写完 h 的全部 K 后只 Set 一次，
                     // 本 tile 的首个 chunk 前等待即可（后续 chunk 直接读 GM h，无 staging 覆盖风险）。
-                    if (waitTile) {
+                    // P17（K-split）：cubeBlockDimK > 1 时本 AIC 读的是全部行、而物理配对的 2 个 AIV
+                    // 只生产其中一小段，逐 tile 的 8 号信用不覆盖「全部 h 就绪」；此时 A/B 之间由编排层
+                    // 的全局 SyncAll 排序，不 Wait(8)、也不 Set(9)。
+                    if ((!kSplit_) && waitTile) {
                         CrossCoreWaitFlag(FLAG_AIV_TO_AIC);
                         waitTile = false;
                     }
@@ -141,7 +157,9 @@ public:
             }
             if constexpr (sizeof(AT) == 2U) {
                 // 9 号 flag（快路，逐 tile）：本 M tile 消费完毕（广播给配对的 2 个 AIV 子块）
-                CrossCoreSetFlag<SYNC_MODE2_VAL, PIPE_FIX>(FLAG_AIC_TO_AIV);
+                if (!kSplit_) {
+                    CrossCoreSetFlag<SYNC_MODE2_VAL, PIPE_FIX>(FLAG_AIC_TO_AIV);
+                }
             }
         }
     }
@@ -356,10 +374,14 @@ private:
             // ⚠ L0 侧一律单槽 + 逐子块排空（与穿刺 bf16_mmad_20261117 的 l0Double=0 口径一致）。
             //   双缓冲 + 跨子块信用在本平台实测不可靠：hi/lo 两次 LoadData 中偶发丢失（表现为
             //   投影少一半 lo 项）以及随机挂死。
+            curGram_ = CeilAlignU(mm.curML1, BLOCK_CUBE); // P0: 本 tile 的 Gram 几何
             LoadAToL0A(kL1Offset, l1LoopIdx, mm, kStep);
             LoadBToL0B(kL1Offset, kChunkPos, mm, 0U, kStep);
             if constexpr (sizeof(AT) == 2U) {
                 LoadBToL0B(kL1Offset, kChunkPos, mm, 1U, kStep);
+                if (gramMode_) {
+                    LoadGramB(kL1Offset, l1LoopIdx, mm, kStep);
+                }
             }
             MegaSyncNow<HardEvent::MTE1_M>(EV_L0_PAIR);
             if constexpr (sizeof(AT) == 2U) {
@@ -369,12 +391,53 @@ private:
                 MmadAB(isFirstL0, false, 0U, kStep);
                 PipeBarrier<PIPE_M>();
                 MmadAB(false, isLastL0, 1U, kStep);
+                if (gramMode_) {
+                    // Gram 复用同一 L0A 基址（B 在独立 L0B 区、写到独立 L0C 区），同样需要 M 屏障。
+                    PipeBarrier<PIPE_M>();
+                    GramMmad(isFirstL0, isLastL0, kStep);
+                }
             } else {
                 MmadAB(isFirstL0, isLastL0, 0U, kStep);
             }
             // 排空 M 流水后下一子块才能改写 L0A/L0B
             MegaSyncNow<HardEvent::M_MTE1>(EV_L0_PAIR);
         }
+    }
+
+    // P0：Gram 的 B 操作数。L1 的 h tile 是 [k/16][m][16] 的 nz 布局；对 n=m 的 B 操作数
+    // 而言这是同一组 16x16 row-major 分形，按 32 B block 线性搬运即可（与 fn 的 LoadBToL0B 同构）。
+    // P0-v6：Gram 的 B 操作数（= h）。h tile 与 fn tile 用完全相同的 Nd2Nz 构造
+    //（nValue=行数, dValue=k, dstNzC0Stride=align(行,16)），而 fn 的线性 LoadData2D
+    // 已被投影 Mmad 长期验证 ⇒ h 线性装载同样成立（L1 内 [kG][mG] 顺序恰为 B 的
+    // [kG][nG=mG] 期望序）。v3 的 V2-API ifTranspose 装载反而产生坏 lane（残留异常）。
+    __aicore__ inline void LoadGramB(uint32_t kL1Offset, uint32_t l1LoopIdx, const MmParams& mm, uint32_t kStep)
+    {
+        // ⚠ Gram 几何按本 tile 的 curML1 对齐（curGram），不能用 gramAligned_：
+        // 尾 tile（curML1<gramAligned）的 L1 A tile 只有 1 个 mG、pitch=CeilAlign(curML1,16)，
+        // 按 gramAligned 装载会读到错位/陈旧分形（实证 S=1024 尾 tile 全部 token 坏点）。
+        const uint32_t curGram = CeilAlignU(mm.curML1, BLOCK_CUBE);
+        LoadData2DParams p;
+        p.startIndex = 0;
+        p.repeatTimes = static_cast<uint8_t>((curGram / BLOCK_CUBE) * (kStep / BLOCK_CUBE));
+        p.srcStride = 1;
+        p.dstGap = 0;
+        LocalTensor<AT> l1Base = l1a_[(l1LoopIdx % kBufNum) * kASlotElems + curGram * kL1Offset];
+        LoadData(l0bGram_, l1Base, p);
+    }
+
+    // P0：Gram = h x h^T 的 mAligned x mAligned x kStep Mmad，累加到 L0C 偏移 0
+    // （投影在 L0C_A2_BUF_OFFSET，两者不重叠）。
+    // ⚠ 必须保持单次大 K Mmad：拆成 k=16 逐分形累加会触发 aicore 异常（2026-12-02 实测）。
+    __aicore__ inline void GramMmad(bool isFirstL0, bool isLastL0, uint32_t kStep)
+    {
+        MmadParams p;
+        p.m = curGram_;
+        p.n = static_cast<uint16_t>(curGram_);
+        p.k = static_cast<uint16_t>(kStep);
+        p.cmatrixInitVal = isFirstL0;
+        p.cmatrixSource = false;
+        p.unitFlag = isLastL0 ? UNIT_FLAG_FINAL : UNIT_FLAG_NON_FINAL;
+        Mmad(l0c_[0], l0a_[0], l0bGram_, p);
     }
 
     // 一次 3D 载入 kStep 个 K。FP32 兼容路径沿用原口径（channelSize = kExtension = 32，
@@ -461,7 +524,12 @@ private:
     // ---------------------------------------------------------------
     __aicore__ inline void Fixp(uint32_t mTile, const MmParams& mm)
     {
-        // 投影：nz2nd，目标 wsMix[kBlk][mTile][0:24]
+        // 投影：nz2nd，目标 wsMix[kBlk][mTile][0:24]。
+        // ⚠ P0-v4 顺序定版：CO1->GM 的 FINAL unitFlag 按 Mmad 登记顺序 FIFO 消费，
+        // fixpipe 顺序必须与 Mmad 的 FINAL 顺序一致（投影的 FINAL Mmad 在前、Gram 的
+        // FINAL Mmad 在后）。v2/v3 曾把 Gram fixpipe 放前面，它消费了投影的 C 记录，
+        // ring 里全是投影行（dump 实证 ring row == mix 行）。两个写都是 nz2nd，
+        // 共用 (1,1,1) 标志，无 nz/nz2nd 冲突。
         SetFixpipeNz2ndFlag(1, 1, 1);
         DataCopyCO12DstParams projP;
         // 与 Mmad 写入 L0C 的 n 列数保持一致（16 bit 为 32，FP32 为 24）
@@ -472,12 +540,39 @@ private:
         projP.srcStride = static_cast<uint16_t>(CeilAlignU(mm.curML1, BLOCK_CUBE));
         projP.dstStride = static_cast<uint16_t>(mm.nOutSize);
         projP.unitFlag = UNIT_FLAG_FINAL;
-        DataCopy(mixGm_[static_cast<int64_t>(mTile) * MIX_HC_ALIGN], l0c_[L0C_A2_BUF_OFFSET], projP);
+        // P23：行距与基址都按 mm.nOutSize（= tiling.mixHcAlign，K-split 为 32）
+        DataCopy(mixGm_[static_cast<int64_t>(mTile) * mm.nOutSize], l0c_[L0C_A2_BUF_OFFSET], projP);
+
+        // P0-v2：整块 Gram（gramAligned x gramAligned）nz2nd 写入 ring 槽
+        // （每槽 mAligned*mAligned floats 的 ND 平铺），对角线即各 token 平方和，
+        // 由 stage C 以对角步长 2D 读出。
+        if constexpr (sizeof(AT) == 2U) {
+            if (gramMode_) {
+                // 尾 tile 只写槽顶部 curGram x curGram（行距仍为 gramAligned，stage C 读法不变）
+                DataCopyCO12DstParams gramP;
+                gramP.nSize = static_cast<uint16_t>(curGram_);
+                gramP.mSize = static_cast<uint16_t>(curGram_);
+                gramP.quantPre = QuantMode_t::NoQuant;
+                gramP.nz2ndEn = true;
+                gramP.srcStride = static_cast<uint16_t>(curGram_);
+                gramP.dstStride = static_cast<uint16_t>(gramAligned_);
+                gramP.unitFlag = UNIT_FLAG_FINAL;
+                const uint32_t slotBase = (tileSeq_ % GRAM_SLOTS) * gramAligned_ * gramAligned_;
+                DataCopy(gramGm_[static_cast<int64_t>(slotBase)], l0c_[0], gramP);
+                ++tileSeq_;
+            }
+        }
 
         SetFlag<HardEvent::FIX_M>(EV_FIX_M);
     }
 
     const MegaMhcTilingData* tiling_ = nullptr;
+    bool gramMode_ = false;   // P0: Gram 平方和
+    bool kSplit_ = false;     // P17: cubeBlockDimK > 1（不收发 8/9 号信用）
+    uint32_t gramAligned_ = 0U; // ceil(mL1,16)
+    uint32_t gramElems_ = 0U;   // Gram B tile 元素数 = mAligned * kStepMax
+    uint32_t curGram_ = 0U;     // P0: 本 tile 的 Gram 几何 = CeilAlign(curML1,16)
+    uint32_t tileSeq_ = 0U;     // 本 AIC 已完成的 M tile 序号（ring 槽 = seq % GRAM_SLOTS）
     uint32_t curML1_ = 0U;    // Mmad 使用的当前 M tile 行数
     uint32_t l1aParity_ = 0U; // FP32 兼容路径的 wsHq 双缓冲槽位号
 
@@ -488,11 +583,13 @@ private:
     GlobalTensor<AT> fnLoGm_;
     GlobalTensor<AT> aGm_;
     GlobalTensor<float> mixGm_;
+    GlobalTensor<float> gramGm_;
 
     LocalTensor<AT> l1a_;
     LocalTensor<AT> l1b_;
     LocalTensor<AT> l0a_;
     LocalTensor<AT> l0b_;
+    LocalTensor<AT> l0bGram_;
     LocalTensor<float> l0c_;
 };
 

@@ -58,7 +58,8 @@ public:
         // workspace 三段基址（各段自身已 512 B 对齐，见 DESIGN §3.9.3）；快路下 wsHq 区间复用为 wsFn
         const uint64_t wsHqBytes = tiling_->wsHq;
         const uint64_t wsMixBytes = tiling_->wsMix;
-        const uint64_t mixStride = static_cast<uint64_t>(tiling_->bs) * MIX_HC_ALIGN;
+        // P23：wsMix 行 pitch 取 tiling.mixHcAlign（K-split 为 32，其余 128）
+        const uint64_t mixStride = static_cast<uint64_t>(tiling_->bs) * tiling_->mixHcAlign;
 
         if ASCEND_IS_AIV {
             if (bf16) {
@@ -75,13 +76,20 @@ public:
                 if (bf16) {
                     // 快路：B = wsFn 的 hi/lo，A = BF16 h（零 staging）
                     const uint64_t fnLoOff = static_cast<uint64_t>(tiling_->wsFn) / 2U;
-                    cubeBf_.Init(workspace, workspace + fnLoOff, h, workspace + mixOff, tiling_, pipe);
+                    // P0：Gram ring 基址（wsHq+wsMix+wsSq 之后），每个 AIC 逻辑块 GRAM_SLOTS 个 tile 槽
+                    const uint64_t gramStride = static_cast<uint64_t>(GRAM_SLOTS) *
+                        RoundUp16(tiling_->mL1Size) * RoundUp16(tiling_->mL1Size) *
+                        static_cast<uint64_t>(sizeof(float));
+                    const uint64_t gramOff = wsHqBytes + tiling_->wsMix + tiling_->wsSquareSum +
+                        static_cast<uint64_t>(blk) * gramStride;
+                    cubeBf_.Init(workspace, workspace + fnLoOff, h, workspace + mixOff, workspace + gramOff,
+                        tiling_, pipe);
                 } else {
                     // 兼容路径：每个 AIC 逻辑块独占 wsHq 的双缓冲 slot
                     const uint64_t hqOff = static_cast<uint64_t>(blk) * 2U *
                         static_cast<uint64_t>(tiling_->mL1Size) *
                         static_cast<uint64_t>(tiling_->kStagingPitch) * static_cast<uint64_t>(sizeof(float));
-                    cubeFp_.Init(hcFn, nullptr, workspace + hqOff, workspace + mixOff, tiling_, pipe);
+                    cubeFp_.Init(hcFn, nullptr, workspace + hqOff, workspace + mixOff, nullptr, tiling_, pipe);
                 }
             }
         }
@@ -111,6 +119,27 @@ public:
             const uint32_t mEnd = MinU(mBase + tiling_->multCoreSplitMSize, tiling_->bs);
             const uint32_t kEnd = MinU(kBase + tiling_->splitKSize, tiling_->k);
 
+            // P17（stage B 的 K-split）：cubeBlockDimK > 1 时每个 AIC 逻辑块负责「全部 M 行 x 一段 K」，
+            // 阶段 B 的 M 方向只有 1 个逻辑块，其余 AIC 分给 K 方向。此时：
+            //   - 逐 tile 的 8/9 号信用不适用（一个 h 生产者对多个跨物理核的 AIC，物理配对的信用无法
+            //     配平）：全程不预置、不按 tile 收发；
+            //   - 全部 AIV 都是生产者（aivProdBlocks == aivNum）：阶段 A 的行分区与阶段 B 的 M/K 逻辑块号
+            //     无关，按 blk/2 平分 bs 行（切法与 cubeBlockDimK == 1 时的 multCoreSplitMSize 相同）；
+            //   - 次序（只用本 kernel 既有路径已验证的原语，不依赖 SyncAll<false> 的 AIC 侧等待，
+            //     见下方 ISSUE-012）：
+            //       AIV: SplitFn -> 阶段 A -> AIV-only SyncAll<true> -> 每个 AIV 向物理配对的 AIC Set(8)
+            //       AIC: Wait(8)（一次 Wait 消费两个配对 AIV 的 Set；两个都到齐 == 全部 h/wsFn 就绪）
+            //            -> 阶段 B
+            //       全体: SyncAll<false>（AIV 侧等待，同非流式路径）-> AIV 阶段 C
+            // K-split 形状一律非流式（host 侧 stageCStream=0），不走 8/9 号信用驱动的流式编排。
+            // ⚠ 仅限快路：兼容路径（FP32 staging，k % 32 != 0）的 host 求解（SolveStageB）对小 bs 本来
+            // 就会给出 cubeBlockDimK > 1，它走的是逐 chunk 的 8/9 号握手且没有 postFast_，不属于这里
+            // 的 K-split 编排（快路的 cubeBlockDimK > 1 只可能来自 SolveStageBFast 的 K-split 分支）。
+            const bool kSplit = (kBlkNum > 1U) && (tiling_->stageABf16 != 0U);
+            const uint32_t aRows = CeilDivU(tiling_->bs, tiling_->aivProdBlocks / 2U);
+            const uint32_t aMBase = cube * aRows;
+            const uint32_t aMEnd = MinU(aMBase + aRows, tiling_->bs);
+
             // 生产-消费握手（正信用模型；两条路径粒度不同，必须与 AIV 生产者严格配平）：
             //   兼容路径（FP32 staging）：粒度 = (M tile, K chunk)
             //     AIC: 预置 2 个 9 号信用 -> 每 chunk Wait(8) -> 算完 Set(9)
@@ -122,7 +151,7 @@ public:
             // 改为「先 Set(8) 后 Wait(9)」的 lock-step 变体，实测在 L0_005 上出现一次不可恢复的
             // 挂死（rtStreamSynchronize 空转 >5 min），故回到已验证模型。0 tile 逻辑块两侧都不参与。
             if ASCEND_IS_AIC {
-                if (cube < uBlk) {
+                if ((!kSplit) && (cube < uBlk)) {
                     CrossCoreSetFlag<SYNC_MODE2_VAL, PIPE_FIX>(FLAG_AIC_TO_AIV);
                     CrossCoreSetFlag<SYNC_MODE2_VAL, PIPE_FIX>(FLAG_AIC_TO_AIV);
                 }
@@ -137,17 +166,21 @@ public:
             if (tiling_->stageABf16 != 0U) {
                 if ASCEND_IS_AIV {
                     if (blk < tiling_->aivProdBlocks) {
-                        postFast_.SplitFn(hcFn_);
+                        postFast_.SplitFn(hcFn_, kSplit); // P21：K-split 下尾部与阶段 A 首 chunk 搬入重叠
                     }
-                    // 所有 AIV 都参与（含非生产者），保证屏障计数一致
-                    SyncAll<true>();
-                    if (blk < tiling_->aivProdBlocks) {
+                    // 所有 AIV 都参与（含非生产者），保证屏障计数一致。
+                    // P17（K-split）：序言不设屏障、不发 8 号——wsFn 与 h 一并在阶段 A 之后发布
+                    //（见下方非流式路径）。
+                    if (!kSplit) {
+                        SyncAll<true>();
+                    }
+                    if ((blk < tiling_->aivProdBlocks) && (!kSplit)) {
                         // PIPE_MTE3 触发：保证此前的 MTE3 写（wsFn）完成后才发布 flag
                         CrossCoreSetFlag<SYNC_MODE2_VAL, PIPE_MTE3>(FLAG_AIV_TO_AIC);
                     }
                 }
                 if ASCEND_IS_AIC {
-                    if (cube < uBlk) {
+                    if ((cube < uBlk) && (!kSplit)) {
                         // B 预取（cubeBf_.Process 内）之前先等 wsFn 就绪
                         CrossCoreWaitFlag(FLAG_AIV_TO_AIC);
                     }
@@ -159,7 +192,9 @@ public:
             // SyncAll<false>()；8/9 号逐 tile 信用保证 tile j-2 的 h/平方和（本核 MTE3 写，
             // ProcessRows 入口补局部 MTE3->MTE2 同步）与 wsMix（配对 AIC 已 Set(9)）均可读。
             // mid/small 等 stageCStream=0 的形状走下方原路径，逐字节不变。
-            if ((tiling_->stageABf16 != 0U) && (tiling_->stageCStream != 0U)) {
+            // P17：K-split 不使用逐 tile 的 8/9 号信用，即使 tiling 误标流式也不进入本分支
+            //（非 K-split 的快路恒 cubeBlockDimK == 1，条件对既有形状恒真）。
+            if ((tiling_->stageABf16 != 0U) && (tiling_->stageCStream != 0U) && (!kSplit)) {
                 if ASCEND_IS_AIV {
                     if (blk < tiling_->aivProdBlocks) {
                         StageCStreamProducer(sub, mBase, mEnd);
@@ -175,7 +210,15 @@ public:
             }
 
             if ASCEND_IS_AIV {
-                if (blk < tiling_->aivProdBlocks) {
+                if (kSplit) {
+                    // P17（K-split）：全部 AIV 生产自己的行段（无逐 tile 握手）；空行段只回收 Init 预置信用
+                    postFast_.ProcessNoHandshake(aMBase, aMEnd, sub);
+                    // 全部 AIV 的 SplitFn/阶段 A 的 MTE3 写完成后，各自通知物理配对的 AIC。
+                    // 屏障入口的 PipeBarrier<PIPE_ALL> 已排空本核 MTE3；8 号信用全体 AIV 各 Set 一次、
+                    // 全体 AIC 各 Wait 一次，严格配平（同序言：PIPE_MTE3 触发，先于 AIC 的 B 预取）。
+                    SyncAll<true>();
+                    CrossCoreSetFlag<SYNC_MODE2_VAL, PIPE_MTE3>(FLAG_AIV_TO_AIC);
+                } else if (blk < tiling_->aivProdBlocks) {
                     if (tiling_->stageABf16 != 0U) {
                         postFast_.Process(cube, sub, mBase, mEnd);
                     } else {
@@ -185,6 +228,12 @@ public:
             }
 
             if ASCEND_IS_AIC {
+                if (kSplit) {
+                    // P17（K-split）：两个配对 AIV 都到齐 == 全部 h/wsFn 就绪。信用模型同序言：AIC 的一次
+                    // Wait(8) 消费两个配对 AIV 各一次 Set（2 Set <-> 1 Wait）。不参与阶段 B 的 AIC
+                    //（cube >= uBlk）同样消费自己那一份，与全体 AIV 的 Set 严格配平。
+                    CrossCoreWaitFlag(FLAG_AIV_TO_AIC);
+                }
                 if (cube < uBlk) {
                     if (tiling_->stageABf16 != 0U) {
                         cubeBf_.Process(mBase, mEnd, kBase, kEnd);
@@ -237,11 +286,16 @@ private:
         }
         // P7：单 tile 流式（small-like）时，阶段 C 的 sq 搬运与 rstd 只依赖本核阶段 A 的输出，
         // 提前到 AIC 9 号信用等待之前完成，用 AIC（B 预取 + Cube）的等待时间覆盖这段计算。
-        if ((tileCnt == 1U) && (mBase < mEnd)) {
+        // P0：Gram 模式下平方和由 AIC 生产，必须等 9 号信用后才能读 ring，故禁用该提前路径。
+        // P7（R 上限）：ProcessRowsPreAic 只处理首批（r_ 行），其后的 ProcessRows(skipPre) 会跳过
+        //   首批的 sq/rstd。sub-tile 行数超过 r_ 时存在第二批，故仅在单批（rows <= r_）时启用。
+        if ((tileCnt == 1U) && (mBase < mEnd) && (tiling_->reserved1 == 0U)) {
             const uint32_t realMSize = MinU(mL1Size, mEnd - mBase);
             const uint32_t rowLo = MegaMhcHcPostFast<T>::SubRowLo(realMSize, sub);
             const uint32_t rows = MegaMhcHcPostFast<T>::SubRows(realMSize, sub);
-            vec_.ProcessRowsPreAic(mBase + rowLo, rows);
+            if (rows <= tiling_->activeRowFactor) {
+                vec_.ProcessRowsPreAic(mBase + rowLo, rows, 0U, rowLo);
+            }
         }
         // 回收 Init 预置的 event 信用，随后阶段 C 才复用同一 event ID 空间
         postFast_.FinishCredits();
@@ -266,7 +320,9 @@ private:
         const uint32_t realMSize = MinU(mL1Size, mEnd - mTile);
         const uint32_t rowLo = MegaMhcHcPostFast<T>::SubRowLo(realMSize, sub);
         const uint32_t rows = MegaMhcHcPostFast<T>::SubRows(realMSize, sub);
-        vec_.ProcessRows(mTile + rowLo, rows);
+        // P0：idx 与配对 AIC 的 tile 序号一致，Gram ring 槽 = idx % GRAM_SLOTS；
+        // A 的行是 token，故行偏移就是该 AIV 子块首 token 在 tile 内的 token 偏移。
+        vec_.ProcessRows(mTile + rowLo, rows, idx % GRAM_SLOTS, rowLo);
     }
 
     const MegaMhcTilingData* tiling_ = nullptr;

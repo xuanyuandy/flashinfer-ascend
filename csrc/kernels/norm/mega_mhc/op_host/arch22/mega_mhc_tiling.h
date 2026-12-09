@@ -16,7 +16,8 @@
  *   9 x uint32 + int64(t+4 对齐填充) + 2 x float + uint32 + 12 x uint32 + 7 x uint32 + 5 x uint64。
  * 源工程直接将 POD 指针交给 kernel；FlashInfer 的 op-package 构建要求通过
  * REGISTER_TILING_DATA_CLASS 绑定 OpType，因此这里用 BEGIN_TILING_DATA_DEF 宏定义并由
- * FI_REGISTER_TILING 注册。Kernel 侧只消费生成的 kernel_tiling/kernel_tiling.h。
+ * FI_REGISTER_TILING 注册。Kernel 侧使用 op_kernel/arch22/mega_mhc_tiling_data.h 中
+ * 字段顺序/类型完全一致的显式 POD（CANN 的 op-package 内核构建不生成该结构体）。
  */
 
 #ifndef __MEGA_MHC_TILING_H__
