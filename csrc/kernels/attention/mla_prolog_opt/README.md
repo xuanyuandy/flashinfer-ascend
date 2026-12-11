@@ -2,7 +2,7 @@
 
 面向 Ascend 950 的 CATLASS Python MLA Prolog 算子，适用于 MXFP8 权重量化场景（`weight_quant_mode=3`）。KV 缓存采用每条 656 字节的打包格式。
 
-入口为 `src/mla_prolog.py::run`。`weight_layout=1` 接收格式 29 的 NZ 权重或连续的四维打包张量，三路 MXFP8 权重使用 ND 布局的 E8M0 scale。`query_layout=0` 分别输出末维为 512 和 64 的 BF16 Query NoPE 和 RoPE。`query_layout=1` 直接输出末维为 576 的合并张量。算子原地更新指定的 KV 缓存槽位，跳过负索引。
+入口为 `src/mla_prolog.py::run`。`weight_layout=1` 接收格式 29 的 NZ 权重或连续的四维打包张量，三路 MXFP8 权重使用 ND 布局的 E8M0 scale。`query_layout=0` 分别输出末维为 512 和 64 的 BF16 Query NoPE 和 RoPE。`query_layout=1` 直接输出末维为 576 的合并张量。`query_layout=2` 在同一次 launch 里把 NoPE 与 RoPE 写成 `[heads, tokens, Dn+Dr]`，`query_rope` 返回空张量。算子原地更新指定的 KV 缓存槽位，跳过负索引。
 
 ## 实现方案
 
