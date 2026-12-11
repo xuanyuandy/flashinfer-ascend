@@ -1,0 +1,68 @@
+--- a/vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py
++++ b/vllm_ascend/quantization/methods/w4a8/w4a8_mxfp4.py
+@@ -16,13 +16,13 @@
+ #
+
+
++import os
+ from typing import Any
+
+ import torch
+ import torch_npu
+ from vllm.config import get_current_vllm_config
+ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+-
+ from vllm_ascend.ascend_config import get_ascend_config
+ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+ from vllm_ascend.device.device_op import DeviceOperator
+@@ -375,6 +375,19 @@
+             # Non-mega path (npu_grouped_matmul): format-cast to FRACTAL_NZ and
+             # transpose to (in, out) so the packed FP4 K is interpreted correctly.
+             w13 = layer.w13_weight.data
++            if (
++                os.getenv("VLLM_ASCEND_CATLASS_SITU") == "1"
++                and self._is_situ(layer)
++                and self._has_fast_situ_op()
++                and self.group_size == 32
++                and tuple(w13.shape) in ((14, 6144, 1792), (28, 6144, 1792))
++                and w13.dtype == torch.uint8
++            ):
++                from vllm_ascend.ops.kimi_catlass_situ_adapter import PreparedGroupedMatmulSituQuant
++
++                layer._kimi_catlass_situ = PreparedGroupedMatmulSituQuant.from_model(
++                    w13.view(torch.float4_e2m1fn_x2), layer.w13_weight_scale.data
++                )
+             if self._needs_semantic_fp4_w13(layer):
+                 # The native GMSQ schema requires FP4 semantic dtype metadata.
+                 w13 = w13.view(torch.float4_e2m1fn_x2)
+@@ -396,6 +409,8 @@
+             return
+         if self.use_expert_weight_list:
+             raise RuntimeError("RL weight reload is not supported with W4A8-MXFP expert lists (EPLB or MegaMoe).")
++        if hasattr(layer, "_kimi_catlass_situ"):
++            del layer._kimi_catlass_situ
+         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
+         layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
+         layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, 2)
+@@ -441,6 +456,21 @@
+             and mlp_compute_input.group_list.dtype == torch.int64
+             and self.group_size == 32
+         )
++        prepared = getattr(layer, "_kimi_catlass_situ", None)
++        if use_fast_unfused_situ and prepared is not None:
++            beta = 1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta
++            linear_beta = mlp_compute_input.activation_situ_linear_beta or 0.0
++            if prepared.supports(hidden_states, pertoken_scale, mlp_compute_input.group_list, beta, linear_beta):
++                out, scale = prepared(
++                    hidden_states,
++                    pertoken_scale,
++                    mlp_compute_input.group_list,
++                    mlp_compute_input.group_list_type,
++                    beta,
++                    linear_beta,
++                )
++                dispose_tensor(mlp_compute_input.hidden_states)
++                return out, maybe_normalize_mxfp_scale_layout(scale)
+         if (
+             not use_fast_unfused_situ
+             and mlp_compute_input.activation == MoEActivation.SITU
