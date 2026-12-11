@@ -12,6 +12,7 @@ distributions.
 | `csrc/kernels/attention/mla_qkv_prolog/op_kernel/ordered_kv_a_mmad.h` | CATLASS, `include/catlass/gemm/block/block_mmad_pingpong.hpp` | v2.2.0, `6c0a3242b2effd861ac91aab1999f2226b643614` |
 | `tests/support/catlass_golden.py` | CATLASS, `examples/49_ascend950_flash_attention_infer/gen_data.py` | `41bf90da655bba3c66d0acd7e00abe33960ecfd6` (frozen numerical reference) |
 | `csrc/kernels/gemm/grouped_matmul_swiglu_quant/` | vllm-ascend, `csrc/gmm/grouped_matmul_swiglu_quant/` | `535ae0bb911cb378819f52fcf2e7c8b67fde3f51` |
+| `csrc/kernels/gemm/mixed_quant_group_matmul_activation_quant_down/` | cann/ops-transformer, `experimental/gmm/mixed_w2_w4_grouped_matmul_swiglu_quant_down_weight_nz/` and GMM storage validation (PR !15071) | `6928505a20585f5092ea99946314419fa781e925` |
 | `csrc/kernels/gemm/grouped_matmul_k_dim/` | cann/ops-transformer, `experimental/gmm/gmm_k_dim/` (merge request !12993) | merge commit `2719e3859` |
 | `csrc/kernels/attention/sparse_flash_attention/` | vllm-ascend, `csrc/attention/sparse_flash_attention/` (arch22) | `535ae0bb911cb378819f52fcf2e7c8b67fde3f51` |
 | `csrc/kernels/attention/lightning_indexer_grad_kl_loss/` | cann/ops-transformer, `experimental/attention/lightning_indexer_grad_kl_loss/` (merge request !12993) | `2719e38591f4dcb534e7de4ac78296cb28243c15` |
