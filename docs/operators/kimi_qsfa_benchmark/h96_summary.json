@@ -1,0 +1,115 @@
+{
+  "scope": "Q_heads=96, non-DCP, S1 in {32, 36, 48, 64, 128}, q_per_seq in {4, 8} (S1=36 uses q=4, B=9), S2 in [1K, 1M]",
+  "hardware": "Ascend950DT",
+  "measurement": {
+    "tool": "msopprof",
+    "samples": "2 warmup + 4 hot calls (median of 4 hot calls)",
+    "mfu_peak_tflops": 432.0,
+    "mbu_peak_gbps": 4000.0,
+    "baseline": "vLLM-Ascend (npu_kv_quant_sparse_flash_attention_vllm, return_softmax_lse=True)",
+    "note": "Measured on the final source operator bundle before migrated-package real_compile/install validation."
+  },
+  "verification": {
+    "accuracy_gate_total": 250,
+    "accuracy_gate_raw_pass": 229,
+    "accuracy_gate_lt50_pass": 21,
+    "accuracy_gate_final_pass": 250,
+    "sanitizer_checks": "6/6 PASS (0 ERROR across memcheck, racecheck, synccheck on S1=36 S2=1K/2K)",
+    "workspace_bytes": {
+      "S1_in_32_64_128": 0,
+      "S1_in_36_48_tail_splitk": 6627328
+    }
+  },
+  "overall": {
+    "cases": 90,
+    "wins_vs_vllm": 90,
+    "qsfa_us_median": 75.1,
+    "qsfa_us_min": 28.87,
+    "qsfa_us_max": 221.95,
+    "vllm_us_median": 169.32,
+    "speedup_median": 2.038,
+    "speedup_min": 1.565,
+    "speedup_max": 4.448,
+    "mfu_pct_median": 67.98,
+    "mfu_pct_max": 77.38,
+    "mbu_pct_median": 34.03,
+    "mbu_pct_max": 35.74
+  },
+  "by_S1": {
+    "S1=32": {
+      "cases": 20,
+      "wins_vs_vllm": 20,
+      "qsfa_us_median": 46.42,
+      "qsfa_us_min": 28.87,
+      "qsfa_us_max": 50.23,
+      "vllm_us_median": 97.06,
+      "speedup_median": 2.107,
+      "speedup_min": 1.97,
+      "speedup_max": 3.625,
+      "mfu_pct_median": 68.16,
+      "mfu_pct_max": 69.39,
+      "mbu_pct_median": 31.59,
+      "mbu_pct_max": 32.05
+    },
+    "S1=36": {
+      "cases": 10,
+      "wins_vs_vllm": 10,
+      "qsfa_us_median": 59.85,
+      "qsfa_us_min": 42.6,
+      "qsfa_us_max": 65.7,
+      "vllm_us_median": 134.9,
+      "speedup_median": 2.261,
+      "speedup_min": 1.768,
+      "speedup_max": 4.024,
+      "mfu_pct_median": 59.46,
+      "mfu_pct_max": 60.35,
+      "mbu_pct_median": 34.48,
+      "mbu_pct_max": 35.34
+    },
+    "S1=48": {
+      "cases": 20,
+      "wins_vs_vllm": 20,
+      "qsfa_us_median": 74.4,
+      "qsfa_us_min": 48.8,
+      "qsfa_us_max": 85.3,
+      "vllm_us_median": 136.62,
+      "speedup_median": 1.833,
+      "speedup_min": 1.565,
+      "speedup_max": 3.275,
+      "mfu_pct_median": 63.5,
+      "mfu_pct_max": 64.37,
+      "mbu_pct_median": 34.66,
+      "mbu_pct_max": 35.25
+    },
+    "S1=64": {
+      "cases": 20,
+      "wins_vs_vllm": 20,
+      "qsfa_us_median": 86.33,
+      "qsfa_us_min": 51.98,
+      "qsfa_us_max": 102.81,
+      "vllm_us_median": 171.39,
+      "speedup_median": 1.992,
+      "speedup_min": 1.834,
+      "speedup_max": 3.435,
+      "mfu_pct_median": 73.15,
+      "mfu_pct_max": 74.06,
+      "mbu_pct_median": 33.88,
+      "mbu_pct_max": 34.3
+    },
+    "S1=128": {
+      "cases": 20,
+      "wins_vs_vllm": 20,
+      "qsfa_us_median": 165.2,
+      "qsfa_us_min": 96.6,
+      "qsfa_us_max": 221.95,
+      "vllm_us_median": 322.97,
+      "speedup_median": 1.967,
+      "speedup_min": 1.775,
+      "speedup_max": 4.448,
+      "mfu_pct_median": 76.63,
+      "mfu_pct_max": 77.38,
+      "mbu_pct_median": 35.43,
+      "mbu_pct_max": 35.74
+    }
+  }
+}
