@@ -1,0 +1,45 @@
+{
+  "source_hashes": {
+    "kimi_catlass_situ_adapter.py": "0b8f88c67a829ab0055cd9e1974bcedc83741a54ff81e432a92812abf46b2b44",
+    "kimi_catlass_situ_decode.py": "56c9902a96589721d03ee19a8db52198d3dd63e5ed0364fdae8a9f0d81c0b4e6",
+    "kimi_catlass_situ_decode_e14.py": "5791aa33efd02f9d68f23de277eb3c99ba07aff70928105e5be8a9fb4560e792",
+    "kimi_catlass_situ_prefill.py": "3bf9f5cea446549953694b3559f65d3bb673a15a8562a33c1d175a6e6927d86a"
+  },
+  "measurement_date": "2026-12-15",
+  "experts": [
+    14,
+    28
+  ],
+  "m_values": [
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096
+  ],
+  "metric": "msopprof device task duration",
+  "executions_per_point": 8,
+  "mean_of_last": 5,
+  "frequency_MHz": 1650,
+  "foreign_process_observed": false,
+  "peak_TFLOPS": 919,
+  "bandwidth_TBps": 4,
+  "accuracy_cases": 32,
+  "accuracy": "both outputs byte exact against model GMM + fast_situ",
+  "performance_rows": 16,
+  "note": "Unfused duration is the sum of two measured device operators; samples do not establish performance at every integer M.",
+  "source_base_commit": "2daf378b4101e49eec828bba96123297d6eea8b5",
+  "source_hashes_lf": {
+    "kimi_catlass_situ_adapter.py": "79a8290a8b156c64260d9cfee10d7fa0c52d77c5c7646519db194c6a3ae1081a",
+    "kimi_catlass_situ_decode.py": "56c9902a96589721d03ee19a8db52198d3dd63e5ed0364fdae8a9f0d81c0b4e6",
+    "kimi_catlass_situ_decode_e14.py": "e208a72f5370bd4fff5110d09ecad2f866cea5a5ae10ec88f7e6c933ba43477e",
+    "kimi_catlass_situ_prefill.py": "3bf9f5cea446549953694b3559f65d3bb673a15a8562a33c1d175a6e6927d86a"
+  },
+  "full_uniform_accuracy_cases": 16576,
+  "nonuniform_accuracy_cases": 120,
+  "torch_regressions_passed": 156,
+  "source_hash_note": "source_hashes identifies the exact device-tested files. source_hashes_lf uses LF for Git comparison. source_base_commit is the pre-tuning baseline."
+}
