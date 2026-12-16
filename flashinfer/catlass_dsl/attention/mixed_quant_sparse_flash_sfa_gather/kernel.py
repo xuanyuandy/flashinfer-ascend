@@ -1646,6 +1646,10 @@ def _mode2_resolve_query(
         raw = tla.recast_ptr(resolved, dtype=tla.Int32)
         record_lock = sync.m_dq_rec0
         width = tiles * KV_BLOCK
+        # 紧随其后的 MTE2 会把 resolved[0, width) 原地覆盖成原始 id，而上一轮（上一个 task，
+        # 或同一 task 的跨 query 预取）的 Vector 可能仍在从同一块内存读描述符 / 有效性掩码。
+        # 这是典型的写后读（WAR）竞争：Vector 没读完、MTE2 已覆盖。先排空 Vector 再覆盖。
+        _signal_pipe(sync.bc_v2m)
         layout = _vector_layout(width, 1)
         record_lock.lock(pipe=tla.pipes.MTE2)
         tla.copy(tla.make_tensor(raw, layout), tla.make_tensor(indices.ptr + first, layout))
