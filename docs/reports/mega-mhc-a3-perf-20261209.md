@@ -37,6 +37,7 @@ kernel 与源 OpsGen 工作区当前交付版同步（相对 A2 首次接入的 
 - **P34 / P35 / P37**：Sinkhorn 64-lane 窗口、YPass 按行发射、Init 表驱动（`#pragma nounroll`）。
 - **token-in-lane Sinkhorn**：Sinkhorn 迭代在 32 位 NCHW 转置后的 token-in-lane 布局中完成（每迭代 10 条指令），四个输出逐位不变。
 - **host 快路径**：adapter 级「已校验调用」memo（键覆盖 shape/dtype/contiguity/device/属性）与 operator 级 fast invocation 缓存，降低每步公共调用开销。
+- **f3（两行合并 Cast，2026-12-16 合入）**：Gram 形状下阶段 A 的 2·dA 平方和累加器 `sqAcc_` 空闲，借它把 comb 行的 `Cast` 两行合并为一条（每整块 chunk 少 2 条向量指令）；输出与上一交付态逐位相同，A3 cold-L2 在生效区间（bs ≥ 385 的 Gram + 整块流式形状）为小幅正收益（详见 `docs/reports/mega-mhc-a3-f3-merge-20261216.md`）。
 
 ## 3. 通用前置
 
@@ -57,18 +58,18 @@ kernel 与源 OpsGen 工作区当前交付版同步（相对 A2 首次接入的 
 
 ### 3.3 最终构建与实现一致性
 
-- 最终 spec：`5f7f85108885b3e019d7d37951b3026a19a052cb682312bcad959df4300afe4c`。
-- kernel object SHA256：`967ca7917d196d6075e1b817c75fc334b9641f35ead1654beddec0a67450f82f`。
-- op-package SHA256：`0382beec7157c7c752b91725771cb4b7ceeec5bef019c7e3c679e1461280d076`。
+- 最终 spec：`d12da148bb8ed462cee9d70b3cf395f460cbea34ac76879f31a3c3d76294520e`（含 f3；上一交付态 `5f7f85108885b3e019d7d37951b3026a19a052cb682312bcad959df4300afe4c` 的 kernel object `967ca791…` / op-package `0382beec…`）。
+- kernel object SHA256：`e0dd5e9e96490fe563ee212079e22ce2a05fba5a1e6443a0d1073695d95ab08b`。
+- op-package SHA256：`ea5eb2aa91c6b825e6687374ba7acdb0ca64493278dab43195809252a40c6e71`。
 - 构建命令：`python -B -m flashinfer.operators build --kernel-id ascendc/norm/mega_mhc/native/Ascend910C --cache-dir build/aot-cache --output-dir build/mega-a3`；由交付态源码树 fresh 构建。
 - kernel 源文件 SHA1（与源工作区交付版逐字一致）：
-  `mega_mhc.h f84168a100be…`、`mega_mhc_hc_post_fast.h f2913991b2bf…`、`mega_mhc_hc_pre_cube.h 3749c5196bfb…`、`mega_mhc_hc_pre_vector.h f0d4710b3250…`、`mega_mhc_tiling.cpp d908c697620e…`。
+  `mega_mhc.h f84168a100be…`、`mega_mhc_hc_post_fast.h 493302db67f3…`（f3 改动）、`mega_mhc_hc_pre_cube.h 3749c5196bfb…`、`mega_mhc_hc_pre_vector.h f0d4710b3250…`、`mega_mhc_tiling.cpp d908c697620e…`。
 
 ## 4. 变更范围与不含范围
 
-相对同步基线 `00cdf02`，本 PR 当前共修改 **15 个文件，+1252 / −206**，并新增本报告：
+相对同步基线 `00cdf02`，本 PR 当前共修改 **17 个文件，+1572 / −210**，并新增两份验证报告（本报告与 `docs/reports/mega-mhc-a3-f3-merge-20261216.md`）：
 
-- `csrc/kernels/norm/mega_mhc/`：kernel 五件套同步到当前交付版（P0/P7/P17/P18/P19/P20/P21/P22/P23/P25/P34/P35/P37/token-in-lane Sinkhorn），A3 适配（入口 arch22 限定、设备侧 TilingData POD）。
+- `csrc/kernels/norm/mega_mhc/`：kernel 五件套同步到当前交付版（P0/P7/P17/P18/P19/P20/P21/P22/P23/P25/P34/P35/P37/token-in-lane Sinkhorn），A3 适配（入口 arch22 限定、设备侧 TilingData POD）；f3（`mega_mhc_hc_post_fast.h` 两行合并 Cast，+35/−14，输出逐位不变）。
 - `flashinfer/ascendc/norm/mega_mhc/implementation.py`、`tests/inventory/mega_mhc.py`、`docs/operators/tensor-ops.md`：目标列表 A2/A3。
 - `flashinfer/operators/norm/mega_mhc/cases.py`：设备 tensor ND format 与新尾块用例。
 - `flashinfer/jit/tensor_adapter.py`、`flashinfer/operators/runtime.py`：已校验调用 memo / fast invocation（host 快路径）。
@@ -77,10 +78,12 @@ kernel 与源 OpsGen 工作区当前交付版同步（相对 A2 首次接入的 
 
 - 不改变公共输入输出语义、K 维累加顺序、FP32 累加或 BF16 舍入方式。
 - 不包含图 capture/replay；保持 `NOT_CAPTURABLE`。
-- 本轮不包含仓级 full / real_compile 验证与功能测试重跑（按任务要求只执行性能测试）。
+- 初始版本不包含仓级 full / real_compile 与功能测试重跑（按任务要求只执行性能测试）；f3 合入时已补算子级全量功能验证与受影响仓级用例（见 §5 更新注），全仓 full/real_compile 矩阵未执行。
 - 本轮不在 A2 上重测性能；A2 支持保留在声明中。
 
 ## 5. 最新验证结果
+
+**（2026-12-16 更新：f3 合入时已补齐全量验证——163 形状矩阵 `h/y` 0 超差、`postOut` 52/`combOut` 23 个形状与基线同脚本同结果，大 S 矩阵 60 形状 `h/y` 0，仓库矩阵 PASS，压力 `h/y` 0 错，16 形状输出哈希与基线 `5f7f8510` 逐位相同，`pytest -m "not real_compile"` 定向 50/48、`tests/framework` quick 1987 passed、`tests/operators`/`tests/packaging` 的 mega_mhc 用例 7+6 passed，A2 交叉构建 PASS。见 `docs/reports/mega-mhc-a3-f3-merge-20261216.md`。）**
 
 本轮按要求**只执行性能测试**。功能正确性引用源工作区的 A3 验证（kernel 源文件与本仓逐字一致，SHA1 见 §3.3）；**未在本仓重跑功能测试**：
 
@@ -126,10 +129,12 @@ kernel 与源 OpsGen 工作区当前交付版同步（相对 A2 首次接入的 
 - 命名形状：prod **1.2506×**、mid **1.0449×**。
 - kernel-only 中位（同次测量，供对照）：S=8192 1040.1 vs 1274.5 us、S=2048 300.9 vs 315.2 us、S=4096 550.3 vs 637.3 us；S=128 66.4 vs 56.5 us（该形状链式 kernel 更短，但端到端 cold 仍持平）。
 
+**f3 增量（2026-12-16，相对上表基线 `5f7f8510`，同进程 ABBA / cold-L2）**：生效区间（bs ≥ 385 的 Gram + 整块流式形状）内**无回退**：S≥1024 两轮 ABBA 一致为 −0.3%~−1.4%（1024 −0.6%、2048 −1.3%、4096 −0.5%、8192 −0.5%），中段补测 416 −2.8%、768 −4.6%、528 −0.8%（噪声内，单轮）；输出逐位不变。S≤384 为 K-split 非 Gram 形状，f3 分支不执行（S=64 的 ABBA 差异为代码布局/测量噪声，不是 f3 代价）。上表未单独重测，f3 相对其差异在表内噪声以下。详见 `docs/reports/mega-mhc-a3-f3-merge-20261216.md`。
+
 
 ## 7. 已知限制与风险
 
-1. **仅性能测试**：本轮未执行仓级 full / real_compile 与功能测试重跑；功能结论引用源工作区。
+1. **仅性能测试**：报告初始版本仅执行性能测试；f3 合入时（2026-12-16）已补齐功能全量验证（见 §5 更新注），仓级 `real_compile`/full 全矩阵仍未执行（仅跑受影响用例）。
 2. **形状覆盖**：主扫描为 `b=1, d=4096`（S=64…8192）与 3 个命名形状（prod/mid/small）；`d` 非 4096 的其它维度、超大 `b*s` 边界未在本轮覆盖。
 3. **A2 未重测**：A2 支持保留声明，但本报告的性能数据全部来自 A3。
 4. **测量噪声**：共享机器上 cold 绝对值会漂移；本报告只使用同进程内的融合/链式比值，且每轮检查设备空闲。

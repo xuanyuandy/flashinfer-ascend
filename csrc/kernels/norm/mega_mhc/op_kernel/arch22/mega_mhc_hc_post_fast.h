@@ -532,24 +532,45 @@ private:
             Mul(outAcc_[i * dA_], xCast_, postBrcb_[i * FLOAT_C0_SIZE], static_cast<uint64_t>(64U), repU8,
                 BinaryRepeatParams{1U, 1U, 0U, 8U, 8U, 0U});
         }
-        for (uint32_t j = 0U; j < HC_MULT; ++j) {
-            // HcPost DoMal-style: 4 row Mul into tempAcc_, then one 4-row Add.
-            Cast(xCast_, rs[j * dA_], RoundMode::CAST_NONE, static_cast<int32_t>(dLen));
-            PipeBarrier<PIPE_V>();
-            for (uint32_t i = 0U; i < HC_MULT; ++i) {
-                Mul(tempAcc_[i * dA_], xCast_, combBrcb_[(j * HC_MULT + i) * FLOAT_C0_SIZE],
-                    static_cast<uint64_t>(64U), repU8, BinaryRepeatParams{1U, 1U, 0U, 8U, 8U, 0U});
-            }
-            PipeBarrier<PIPE_V>();
-            if (dLen == dA_) {
-                Add(outAcc_, outAcc_, tempAcc_, static_cast<int32_t>(HC_MULT * dLen));
-            } else {
-                for (uint32_t i = 0U; i < HC_MULT; ++i) {
-                    Add(outAcc_[i * dA_], outAcc_[i * dA_], tempAcc_[i * dA_],
-                        static_cast<uint64_t>(64U), repU8, BinaryRepeatParams{1U, 1U, 1U, 8U, 8U, 8U});
+        if (gramMode_ && (dLen == dA_)) {
+            // f3：Gram 形状下 sqAcc_ 不参与本路径（平方和由 AIC Gram 计算），借作 2 行 Cast 暂存：
+            // 每 2 个 comb 行一条 Cast（而不是逐行一条），每 chunk 省 2 条指令；行在 UB 内连续
+            // 仅当整块（dLen == dA_）成立，尾块仍走逐行路径。Cast 逐元素、结果与逐行版本逐位相同。
+            for (uint32_t jb = 0U; jb < HC_MULT; jb += 2U) {
+                Cast(sqAcc_, rs[jb * dA_], RoundMode::CAST_NONE, static_cast<int32_t>(2U * dLen));
+                PipeBarrier<PIPE_V>();
+                for (uint32_t jj = 0U; jj < 2U; ++jj) {
+                    const uint32_t j = jb + jj;
+                    LocalTensor<float> srcRow = sqAcc_[static_cast<int64_t>(jj) * dA_];
+                    for (uint32_t i = 0U; i < HC_MULT; ++i) {
+                        Mul(tempAcc_[i * dA_], srcRow, combBrcb_[(j * HC_MULT + i) * FLOAT_C0_SIZE],
+                            static_cast<uint64_t>(64U), repU8, BinaryRepeatParams{1U, 1U, 0U, 8U, 8U, 0U});
+                    }
+                    PipeBarrier<PIPE_V>();
+                    Add(outAcc_, outAcc_, tempAcc_, static_cast<int32_t>(HC_MULT * dLen));
+                    PipeBarrier<PIPE_V>();
                 }
             }
-            PipeBarrier<PIPE_V>();
+        } else {
+            for (uint32_t j = 0U; j < HC_MULT; ++j) {
+                // HcPost DoMal-style: 4 row Mul into tempAcc_, then one 4-row Add.
+                Cast(xCast_, rs[j * dA_], RoundMode::CAST_NONE, static_cast<int32_t>(dLen));
+                PipeBarrier<PIPE_V>();
+                for (uint32_t i = 0U; i < HC_MULT; ++i) {
+                    Mul(tempAcc_[i * dA_], xCast_, combBrcb_[(j * HC_MULT + i) * FLOAT_C0_SIZE],
+                        static_cast<uint64_t>(64U), repU8, BinaryRepeatParams{1U, 1U, 0U, 8U, 8U, 0U});
+                }
+                PipeBarrier<PIPE_V>();
+                if (dLen == dA_) {
+                    Add(outAcc_, outAcc_, tempAcc_, static_cast<int32_t>(HC_MULT * dLen));
+                } else {
+                    for (uint32_t i = 0U; i < HC_MULT; ++i) {
+                        Add(outAcc_[i * dA_], outAcc_[i * dA_], tempAcc_[i * dA_],
+                            static_cast<uint64_t>(64U), repU8, BinaryRepeatParams{1U, 1U, 1U, 8U, 8U, 8U});
+                    }
+                }
+                PipeBarrier<PIPE_V>();
+            }
         }
         if (dLen == dA_) {
             Cast(outBfSlot, outAcc_, RoundMode::CAST_RINT, static_cast<int32_t>(HC_MULT * dLen));
