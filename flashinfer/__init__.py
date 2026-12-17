@@ -8,6 +8,7 @@ M1 起接入（实施路线见 docs/framework_design.md §16）。
 from .version import __version__
 from .activation import silu_and_mul, gelu_and_mul, gelu_tanh_and_mul
 from .attention import BatchAttention
+from .operators.attention.compressor import compressor
 from .attention.catlass_prefill import single_prefill_with_kv_cache_catlass
 from .attention.indexer_prologue import indexer_prologue_k
 from .decode import (
@@ -77,6 +78,7 @@ from .runtime import (
 __all__ = [
     "__version__",
     "BatchAttention",
+    "compressor",
     "silu_and_mul", "gelu_and_mul", "gelu_tanh_and_mul",
     # 对外 API（对标 flashinfer）
     "single_prefill_with_kv_cache",

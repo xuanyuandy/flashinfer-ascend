@@ -228,8 +228,9 @@ def _binary_tensor_signatures(recipe, support):
             raise SchemaError("v2 package tensor parameter order/types differ from recipe: " + role)
         for parameter, slot in zip(declared, slots):
             members = slot if isinstance(slot, list) else [slot]
+            package_name = parameter.alias_of or parameter.name
             if (not members or not parameter.tensor_list and isinstance(slot, list)
-                    or any(not isinstance(p, dict) or p.get("name") != parameter.name for p in members)):
+                    or any(not isinstance(p, dict) or p.get("name") != package_name for p in members)):
                 raise SchemaError("v2 package tensor parameter order/types differ from recipe: " + role)
             if recipe.extended_aclnn:
                 expected = "dynamic" if parameter.tensor_list else "optional" if parameter.optional else "required"

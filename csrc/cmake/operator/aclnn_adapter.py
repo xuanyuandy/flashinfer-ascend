@@ -44,17 +44,24 @@ def workspace_signature(recipe, headers):
             raise ValueError("unsupported generated ACLNN argument: " + argument)
         arguments.append((match[1].strip(), match[2]))
     tensors = recipe["tensor_parameters"]
-    # CANN's C API appends Optional to optional input names and Out to each
-    # output name when there are multiple outputs. Bind these exact aliases,
-    # without accepting arbitrary names or reordering identical tensor types.
-    expected = [(p["name"] + ("Optional" if p.get("optional", False) else ""), "aclTensorList*" if p.get("tensor_list") else "aclTensor*")
+    # CANN's C API appends Optional to optional input names, Ref to a mutated
+    # input reference, and Out to each output name when there are multiple
+    # outputs. Alias outputs reuse their source input and are not separate C
+    # parameters. Bind these exact aliases without reordering tensor types.
+    aliases = {p["alias_of"] for p in tensors if p.get("alias_of") is not None}
+    expected = [(p["name"] + ("Optional" if p.get("optional", False) else "")
+                 + ("Ref" if p["name"] in aliases else ""),
+                 "aclTensorList*" if p.get("tensor_list") else "aclTensor*")
                 for p in tensors if p["role"] == "input"]
     types = {**_NATIVE_INTEGERS, "bool": "bool", "float32": "float", "float64": "double", "string": "char*",
              "int_array": "aclIntArray*", "float_array": "aclFloatArray*", "bool_array": "aclBoolArray*",
              "scalar": "aclScalar*", "dtype": "aclDataType"}
     expected += [(p["name"], types[p["dtype"]]) for p in recipe.get("attributes", ())]
     outputs = [p for p in tensors if p["role"] == "output"]
-    expected += [(p["name"] + ("Out" if len(outputs) > 1 else ""), "aclTensorList*" if p.get("tensor_list") else "aclTensor*") for p in outputs]
+    native_outputs = [p for p in outputs if p.get("alias_of") is None]
+    expected += [(p["name"] + ("Out" if len(native_outputs) > 1 else ""),
+                  "aclTensorList*" if p.get("tensor_list") else "aclTensor*")
+                 for p in native_outputs]
     expected += [("workspaceSize", "uint64_t*"), ("executor", "aclOpExecutor**")]
     actual = [(_name(name), re.sub(r"\s|\bconst\b", "", dtype)) for dtype, name in arguments]
     spellings = {"int": "int32_t", "unsignedint": "uint32_t", "short": "int16_t",
@@ -63,7 +70,7 @@ def workspace_signature(recipe, headers):
     wanted = [(_name(name), dtype) for name, dtype in expected]
     # CANN canonicalizes a single output's C parameter name to "out".
     # Its position and type remain exact; multiple outputs are never reordered.
-    if len(outputs) == 1 and len(actual) == len(wanted) and actual[-3][0] == "out":
+    if len(native_outputs) == 1 and len(actual) == len(wanted) and actual[-3][0] == "out":
         actual[-3] = (wanted[-3][0], actual[-3][1])
     # Optional string attributes are nullable pointers in CANN's C signature;
     # scalar optional attributes keep their ordinary parameter names.
@@ -107,7 +114,7 @@ def torch_call(recipe):
     params = recipe["tensor_parameters"]
     slots = {param["name"]: index for index, param in enumerate(params)}
     arguments = []
-    def tensor(i, param):
+    def tensor(i, param, *, native_argument=True):
         listed, optional = param.get("tensor_list", False), param.get("optional", False)
         output = param["role"] == "output"
         flags = [output, listed, optional]
@@ -127,6 +134,8 @@ def torch_call(recipe):
             kind = {"int4": "Int4", "uint64": "UInt64", "float4_e2m1": "Float4E2M1",
                     "float8_e8m0": "Float8E8M0"}[conversion[0]["native_dtype"]]
             value = f'StorageView{{{value}, StorageKind::{kind}}}'
+        if not native_argument:
+            return
         lines.append(f'    auto p{i} = {value};')
         arguments.append(f'p{i}')
     for i, param in enumerate(params):
@@ -157,7 +166,7 @@ def torch_call(recipe):
         arguments.append(f'a{i}')
     for i, param in enumerate(params):
         if param["role"] == "output":
-            tensor(i, param)
+            tensor(i, param, native_argument=param.get("alias_of") is None)
     # Use the consumed Tensor slices so optional and TensorList widths are resolved.
     for i, param in enumerate(params):
         if param.get("alias_of") is not None:

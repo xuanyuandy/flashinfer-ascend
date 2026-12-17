@@ -187,6 +187,38 @@ def test_attribute_schema_roundtrip_and_native_range(kind, value, invalid):
         param.validate(invalid)
 
 
+def test_alias_uses_reference_input_and_is_omitted_from_native_outputs(binding, tmp_path):
+    from dataclasses import replace
+
+    from flashinfer.jit.recipe import BuildRecipe, TensorParameter
+
+    cache = TensorParameter("cache", "input", "float32", (2, 4), allow_strided=True)
+    out = TensorParameter("out", "output", "float32", (2, 4))
+    scale = TensorParameter("scale", "output", "float32", (2, 4))
+    alias = replace(cache, name="cache_out", role="output", alias_of="cache")
+    recipe = replace(BuildRecipe.from_dict(binding[0]), host_entry="aclnnFiAlias", device_entry="fi_alias", package_op_type="FiAlias",
+                     tensor_parameters=(cache, out, scale, alias),
+                     shape_constraints=(), dtype_signatures=(), attributes=())
+    (tmp_path / "aclnn_fi_alias.h").write_text("""#pragma once
+struct aclTensor;
+struct aclOpExecutor;
+using aclnnStatus = unsigned int;
+extern \"C\" aclnnStatus aclnnFiAliasGetWorkspaceSize(
+  const aclTensor* cacheRef, const aclTensor* outOut, const aclTensor* scaleOut,
+  uint64_t* workspaceSize, aclOpExecutor** executor);
+""")
+    header, _ = generator.workspace_signature(recipe.to_dict(), tmp_path)
+    assert header.name == "aclnn_fi_alias.h"
+    call = generator.torch_call(recipe.to_dict())
+    assert "operands.exact_alias(*t0, *t3);" in call
+    assert "auto p3 =" not in call
+    assert "EXEC_NPU_CMD(aclnnFiAlias, p0, p1, p2)" in call
+
+    header.write_text(header.read_text().replace("cacheRef", "cache"))
+    with pytest.raises(ValueError, match="does not match NativeBinding"):
+        generator.workspace_signature(recipe.to_dict(), tmp_path)
+
+
 def test_exact_alias_resolves_optional_and_list_slots(binding):
     from dataclasses import replace
 
@@ -226,6 +258,27 @@ def test_exact_alias_resolves_optional_and_list_slots(binding):
         _reject_output_overlap(flattened, (separate, shifted, source, exact))
     with pytest.raises(ValueError, match="internally overlapping"):
         _reject_output_overlap(flattened, (separate, separate.clone(), overlap, overlap))
+
+
+def test_package_alias_output_matches_the_source_input_name(binding):
+    from dataclasses import replace
+
+    from flashinfer.jit.op_package import _binary_tensor_signatures
+    from flashinfer.jit.recipe import BuildRecipe, TensorParameter
+    from flashinfer.runtime import SchemaError
+
+    cache = TensorParameter("cache", "input", "float32", (2, 4), allow_strided=True)
+    out = TensorParameter("out", "output", "float32", (2, 4))
+    alias = replace(cache, name="cache_out", role="output", alias_of="cache")
+    recipe = replace(BuildRecipe.from_dict(binding[0]), tensor_parameters=(cache, out, alias),
+                     shape_constraints=(), dtype_signatures=(), attributes=())
+    support = dict(inputs=[dict(name="cache", dtype="float32", format="ND", paramType="required")],
+                   outputs=[dict(name="out", dtype="float32", format="ND", paramType="required"),
+                            dict(name="cache", dtype="float32", format="ND", paramType="required")])
+    assert _binary_tensor_signatures(recipe, support) == list(recipe.native_dtype_signatures)
+    support["outputs"][1]["name"] = "cache_out"
+    with pytest.raises(SchemaError, match="order/types"):
+        _binary_tensor_signatures(recipe, support)
 
 
 def test_low_precision_storage_is_declared_separately_from_strides(binding):
