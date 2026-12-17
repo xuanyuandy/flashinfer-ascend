@@ -9,6 +9,7 @@ DIM_QR = 1280
 
 
 K_CACHE_LAST_DIM = 128
+LONG_KV_CACHE_LAST_DIM = 512
 K_ROPE_DIM = 64
 
 
@@ -19,8 +20,18 @@ def _dtype_name(tensor):
 def _validate_cache(torch, tensor, name, dtype, last_dim):
     if _dtype_name(tensor) != dtype:
         raise ValueError("%s must be %s" % (name, dtype))
-    if len(tensor.shape) != 4 or int(tensor.shape[2]) != 1 or int(tensor.shape[3]) != last_dim:
-        raise ValueError("%s must have shape [NB,NS,1,%d]" % (name, last_dim))
+    rank = len(tensor.shape)
+    if rank == 3:
+        if int(tensor.shape[2]) != last_dim:
+            raise ValueError("%s must have shape [NB,NS,%d] or [NB,NS,1,%d]" %
+                             (name, last_dim, last_dim))
+    elif rank == 4:
+        if int(tensor.shape[2]) != 1 or int(tensor.shape[3]) != last_dim:
+            raise ValueError("%s must have shape [NB,NS,%d] or [NB,NS,1,%d]" %
+                             (name, last_dim, last_dim))
+    else:
+        raise ValueError("%s must have shape [NB,NS,%d] or [NB,NS,1,%d]" %
+                         (name, last_dim, last_dim))
     strides = tuple(int(value) for value in tensor.stride())
     if strides[-1] != 1:
         raise ValueError("%s requires a contiguous last axis" % name)
@@ -33,7 +44,7 @@ def _validate_cache(torch, tensor, name, dtype, last_dim):
     blocks, slots = int(tensor.shape[0]), int(tensor.shape[1])
     if blocks * slots > 1:
         block_stride, slot_stride = strides[0], strides[1]
-        slot_span = int(tensor.shape[3])
+        slot_span = last_dim
         # Positive strides do not imply disjoint slots. Accept the two
         # block-major/column-major families whose slot intervals are provably
         # disjoint; reject interleaved geometries that would race across AIVs.
@@ -72,13 +83,13 @@ def _ensure_nd(tensor, name):
 
 def validate_indexer_prologue_k_static(
         latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index, kv_cache,
-        kv_scale_cache, norm_eps, *, check_device=True):
+        kv_scale_cache, long_kv_cache, norm_eps, *, check_device=True):
     """Static shape/dtype/stride contract; never reads slot values."""
     import math
     import torch
 
     tensors = (latent, w_k, norm_weight_k, rope_cos, rope_sin, cache_index,
-               kv_cache, kv_scale_cache)
+               kv_cache, kv_scale_cache, long_kv_cache)
     if any(not isinstance(tensor, torch.Tensor) for tensor in tensors):
         raise TypeError("IndexerPrologueK requires torch.Tensor arguments")
     if check_device:
@@ -109,8 +120,10 @@ def validate_indexer_prologue_k_static(
     blocks, slots = _validate_cache(torch, kv_cache, "kv_cache", "int8", K_CACHE_LAST_DIM)
     scale_blocks, scale_slots = _validate_cache(
         torch, kv_scale_cache, "kv_scale_cache", "float16", 1)
-    if (blocks, slots) != (scale_blocks, scale_slots):
-        raise ValueError("kv_cache and kv_scale_cache must share [NB,NS]")
+    long_blocks, long_slots = _validate_cache(
+        torch, long_kv_cache, "long_kv_cache", "bfloat16", LONG_KV_CACHE_LAST_DIM)
+    if (blocks, slots) != (scale_blocks, scale_slots) or (blocks, slots) != (long_blocks, long_slots):
+        raise ValueError("all index/long KV caches must share [NB,NS]")
     if isinstance(norm_eps, bool) or not isinstance(norm_eps, (int, float)):
         raise ValueError("norm_eps must be a finite positive float")
     import struct
@@ -138,7 +151,7 @@ def _validate_slots(cache_index, blocks, slots):
 
 def validate_indexer_prologue_k_call(
         latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index, kv_cache,
-        kv_scale_cache, norm_eps):
+        kv_scale_cache, long_kv_cache, norm_eps):
     """Shared eager/meta/direct contract for the rich K entry.
 
     Returns None for T=0 after static checks; otherwise validates the slot
@@ -146,7 +159,7 @@ def validate_indexer_prologue_k_call(
     """
     tokens, blocks, slots = validate_indexer_prologue_k_static(
         latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index, kv_cache,
-        kv_scale_cache, norm_eps)
+        kv_scale_cache, long_kv_cache, norm_eps)
     if tokens == 0:
         return None
     import torch_npu
@@ -161,7 +174,7 @@ def validate_indexer_prologue_k_call(
 
 def indexer_prologue_k(
         latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index, kv_cache,
-        kv_scale_cache, norm_eps=1e-6, kernel_id=None, backend=None):
+        kv_scale_cache, long_kv_cache, norm_eps=1e-6, kernel_id=None, backend=None):
     """Mutate caller-owned K/scale caches in place; return None.
 
     ``T=0`` performs only static checks and returns without touching the AOT
@@ -177,7 +190,7 @@ def indexer_prologue_k(
     del kernel_id, backend
     tokens = validate_indexer_prologue_k_static(
         latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index, kv_cache,
-        kv_scale_cache, norm_eps)[0]
+        kv_scale_cache, long_kv_cache, norm_eps)[0]
     if tokens == 0:
         return None
     from flashinfer.aclnn._ops import ensure_registered
@@ -186,5 +199,5 @@ def indexer_prologue_k(
     # the no-copy ND relabel, so both entry paths cannot drift.
     torch.ops.flashinfer.indexer_prologue_k(
         latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index,
-        kv_cache, kv_scale_cache, float(norm_eps))
+        kv_cache, kv_scale_cache, long_kv_cache, float(norm_eps))
     return None

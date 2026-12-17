@@ -19,12 +19,12 @@ from flashinfer.attention.indexer_prologue import indexer_prologue_k
 
 indexer_prologue_k(
     latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index,
-    kv_cache, kv_scale_cache,
+    kv_cache, kv_scale_cache, long_kv_cache,
     norm_eps=1e-6,
 )
 ```
 
-算子原地更新 `kv_cache` 与 `kv_scale_cache`，返回 `None`。
+算子原地更新 `kv_cache`、`kv_scale_cache` 和 `long_kv_cache`，返回 `None`。三路 cache 共用同一组分页地址，支持 `[P,B,D]` 和 `[P,B,1,D]`。
 
 ## 形状与约束
 
@@ -40,6 +40,9 @@ key[..., -64:] = interleave_rope(key[..., -64:], rope_sin, rope_cos)
 q8, scale = per_row_dynamic_quant(key)          # INT8 + FP16 scale
 scatter_cache_sk(kv_cache, cache_index, q8)
 scatter_cache_sk(kv_scale_cache, cache_index, scale.unsqueeze(-1))
+long_kv = latent.clone()
+long_kv[..., -64:] = interleave_rope(latent[..., -64:], rope_sin, rope_cos)
+scatter_cache_sk(long_kv_cache, cache_index, long_kv)
 return None
 ```
 
@@ -57,10 +60,11 @@ return None
 | `cache_index` | `[T, 2]` | INT32 | ND | 每行 `(block, slot)`；`(-1,-1)` 跳过 |
 | `kv_cache` | `[P, B, 1, 128]` | INT8 | ND | 分页 K data cache，原地更新 |
 | `kv_scale_cache` | `[P, B, 1, 1]` | FP16 | ND | 每行 scale cache，原地更新 |
+| `long_kv_cache` | `[P, B, 1, 512]` | BF16 | ND | 分页 long KV cache，原地更新 |
 
 ### 输出
 
-无返回值；`kv_cache`、`kv_scale_cache` 为被修改的输入，保持原 storage/alias。
+三路 cache 原地更新并复用输入 storage，返回 `None`。
 
 ### 属性
 

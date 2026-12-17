@@ -38,9 +38,10 @@ int32_t SelectBaseM(int64_t tokens, uint64_t aicNum)
 
 ge::graphStatus CheckShapes(gert::TilingContext* context, int64_t& tokens, int64_t& nb, int64_t& ns,
                             uint64_t& keyBlockStride, uint64_t& keySlotStride, uint64_t& scaleBlockStride,
-                            uint64_t& scaleSlotStride)
+                            uint64_t& scaleSlotStride, uint64_t& longKvBlockStride,
+                            uint64_t& longKvSlotStride)
 {
-    for (size_t i = 0; i < 8; ++i) {
+    for (size_t i = 0; i < 9; ++i) {
         OP_CHECK_NULL_WITH_CONTEXT(context, context->GetInputShape(i));
         OP_CHECK_NULL_WITH_CONTEXT(context, context->GetInputDesc(i));
     }
@@ -52,6 +53,7 @@ ge::graphStatus CheckShapes(gert::TilingContext* context, int64_t& tokens, int64
     const auto& cache_index = context->GetInputShape(5)->GetStorageShape();
     const auto& cache = context->GetInputShape(6)->GetStorageShape();
     const auto& scale = context->GetInputShape(7)->GetStorageShape();
+    const auto& longKv = context->GetInputShape(8)->GetStorageShape();
     OP_CHECK_IF(latent.GetDimNum() != 2 || latent.GetDim(1) != INPUT_DIM,
                 OP_LOGE(context->GetNodeName(), "latent must be [T,512]"), return ge::GRAPH_FAILED);
     OP_CHECK_IF(w_k.GetDimNum() != 2 || w_k.GetDim(0) != HEAD_DIM || w_k.GetDim(1) != INPUT_DIM,
@@ -77,6 +79,14 @@ ge::graphStatus CheckShapes(gert::TilingContext* context, int64_t& tokens, int64
          scale.GetDim(3) == 1);
     OP_CHECK_IF(!scaleValid, OP_LOGE(context->GetNodeName(), "kv_scale_cache must be [P,B,1] or [P,B,1,1]"),
                 return ge::GRAPH_FAILED);
+    const bool longKvValid = (longKv.GetDimNum() == 3 && longKv.GetDim(0) == nb &&
+                              longKv.GetDim(1) == ns && longKv.GetDim(2) == INPUT_DIM) ||
+                             (longKv.GetDimNum() == 4 && longKv.GetDim(0) == nb &&
+                              longKv.GetDim(1) == ns && longKv.GetDim(2) == 1 &&
+                              longKv.GetDim(3) == INPUT_DIM);
+    OP_CHECK_IF(!longKvValid,
+                OP_LOGE(context->GetNodeName(), "long_kv_cache must be [P,B,512] or [P,B,1,512]"),
+                return ge::GRAPH_FAILED);
     OP_CHECK_IF(tokens <= 0 || nb < 0 || ns < 0 || tokens > std::numeric_limits<int32_t>::max() ||
                     nb > std::numeric_limits<int32_t>::max() || ns > std::numeric_limits<int32_t>::max(),
                 OP_LOGE(context->GetNodeName(), "invalid T/NB/NS for current full-fusion tiling"),
@@ -88,7 +98,8 @@ ge::graphStatus CheckShapes(gert::TilingContext* context, int64_t& tokens, int64
     // strides supplied by the ACL tensor descriptor.
     const auto* keyStrides = context->GetInputStride(6);
     const auto* scaleStrides = context->GetInputStride(7);
-    OP_CHECK_IF(keyStrides == nullptr || scaleStrides == nullptr,
+    const auto* longKvStrides = context->GetInputStride(8);
+    OP_CHECK_IF(keyStrides == nullptr || scaleStrides == nullptr || longKvStrides == nullptr,
                 OP_LOGE(context->GetNodeName(), "K cache stride metadata is required"),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(keyStrides->GetDimNum() != cache.GetDimNum() ||
@@ -101,20 +112,31 @@ ge::graphStatus CheckShapes(gert::TilingContext* context, int64_t& tokens, int64
                     scaleStrides->GetStride(0) < 0 || scaleStrides->GetStride(1) < 0,
                 OP_LOGE(context->GetNodeName(), "kv_scale_cache requires matching nonnegative strides and contiguous last axis"),
                 return ge::GRAPH_FAILED);
+    OP_CHECK_IF(longKvStrides->GetDimNum() != longKv.GetDimNum() ||
+                    longKvStrides->GetStride(longKv.GetDimNum() - 1) != 1 ||
+                    longKvStrides->GetStride(0) < 0 || longKvStrides->GetStride(1) < 0,
+                OP_LOGE(context->GetNodeName(), "long_kv_cache requires matching nonnegative strides and contiguous last axis"),
+                return ge::GRAPH_FAILED);
     keyBlockStride = static_cast<uint64_t>(keyStrides->GetStride(0));
     keySlotStride = static_cast<uint64_t>(keyStrides->GetStride(1));
     scaleBlockStride = static_cast<uint64_t>(scaleStrides->GetStride(0));
     scaleSlotStride = static_cast<uint64_t>(scaleStrides->GetStride(1));
+    longKvBlockStride = static_cast<uint64_t>(longKvStrides->GetStride(0));
+    longKvSlotStride = static_cast<uint64_t>(longKvStrides->GetStride(1));
     OP_CHECK_IF((nb > 1 && keyBlockStride == 0) || (ns > 1 && keySlotStride == 0) ||
                     (nb > 1 && scaleBlockStride == 0) || (ns > 1 && scaleSlotStride == 0),
                 OP_LOGE(context->GetNodeName(), "cache block and slot strides must be positive"),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF((nb > 1 && longKvBlockStride == 0) || (ns > 1 && longKvSlotStride == 0),
+                OP_LOGE(context->GetNodeName(), "long KV cache block and slot strides must be positive"),
                 return ge::GRAPH_FAILED);
     const auto normType = context->GetInputDesc(2)->GetDataType();
     OP_CHECK_IF(normType != ge::DT_BF16 && normType != ge::DT_FLOAT,
                 OP_LOGE(context->GetNodeName(), "norm_weight_k must be BF16 or FP32"), return ge::GRAPH_FAILED);
     const ge::DataType expected[] = {ge::DT_BF16,  ge::DT_BF16,  normType,    ge::DT_FLOAT,
-                                     ge::DT_FLOAT, ge::DT_INT32, ge::DT_INT8, ge::DT_FLOAT16};
-    for (size_t i = 0; i < 8; ++i) {
+                                     ge::DT_FLOAT, ge::DT_INT32, ge::DT_INT8, ge::DT_FLOAT16,
+                                     ge::DT_BF16};
+    for (size_t i = 0; i < 9; ++i) {
         OP_CHECK_IF(context->GetInputDesc(i)->GetDataType() != expected[i],
                     OP_LOGE(context->GetNodeName(), "input dtype mismatch at %zu", i), return ge::GRAPH_FAILED);
     }
@@ -154,7 +176,10 @@ ge::graphStatus TilingForIndexerPrologueKFullFusion(gert::TilingContext* context
     uint64_t keySlotStride = 0;
     uint64_t scaleBlockStride = 0;
     uint64_t scaleSlotStride = 0;
-    if (CheckShapes(context, tokens, nb, ns, keyBlockStride, keySlotStride, scaleBlockStride, scaleSlotStride) !=
+    uint64_t longKvBlockStride = 0;
+    uint64_t longKvSlotStride = 0;
+    if (CheckShapes(context, tokens, nb, ns, keyBlockStride, keySlotStride, scaleBlockStride, scaleSlotStride,
+                    longKvBlockStride, longKvSlotStride) !=
         ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
@@ -203,6 +228,8 @@ ge::graphStatus TilingForIndexerPrologueKFullFusion(gert::TilingContext* context
     tilingData.set_kvCacheSlotStride(keySlotStride);
     tilingData.set_kvScaleBlockStride(scaleBlockStride);
     tilingData.set_kvScaleSlotStride(scaleSlotStride);
+    tilingData.set_longKvBlockStride(longKvBlockStride);
+    tilingData.set_longKvSlotStride(longKvSlotStride);
     tilingData.set_eps(*eps);
     tilingData.set_normIsFp32(context->GetInputDesc(2)->GetDataType() == ge::DT_FLOAT ? 1 : 0);
     context->SetBlockDim(usedCores);

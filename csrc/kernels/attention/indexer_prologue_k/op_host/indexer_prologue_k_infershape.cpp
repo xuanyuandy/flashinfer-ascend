@@ -18,13 +18,17 @@ graphStatus InferShape4IndexerPrologueKFullFusion(gert::InferShapeContext* conte
 {
     const gert::Shape* cache = context->GetInputShape(6);
     const gert::Shape* scale = context->GetInputShape(7);
+    const gert::Shape* longCache = context->GetInputShape(8);
     gert::Shape* outCache = context->GetOutputShape(0);
     gert::Shape* outScale = context->GetOutputShape(1);
-    if (cache == nullptr || scale == nullptr || outCache == nullptr || outScale == nullptr) {
+    gert::Shape* outLongCache = context->GetOutputShape(2);
+    if (cache == nullptr || scale == nullptr || longCache == nullptr ||
+        outCache == nullptr || outScale == nullptr || outLongCache == nullptr) {
         return ge::GRAPH_FAILED;
     }
     *outCache = *cache;
     *outScale = *scale;
+    *outLongCache = *longCache;
     return ge::GRAPH_SUCCESS;
 }
 
@@ -32,6 +36,7 @@ graphStatus InferDtype4IndexerPrologueKFullFusion(gert::InferDataTypeContext* co
 {
     context->SetOutputDataType(0, context->GetInputDataType(6));
     context->SetOutputDataType(1, context->GetInputDataType(7));
+    context->SetOutputDataType(2, context->GetInputDataType(8));
     return ge::GRAPH_SUCCESS;
 }
 } // namespace

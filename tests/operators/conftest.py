@@ -2,6 +2,8 @@
 
 import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -30,16 +32,36 @@ def npu_runtime(device_runtime):
         torch.npu.set_option({"ALLOW_INTERNAL_FORMAT": previous.decode("ascii")})
 
 
-def _prepare_local_aot(root):
+def _probe_soc_out_of_process():
+    """Discover the SoC before the main process snapshots its CANN OPP paths."""
+    from flashinfer.runtime.targets import GENERAL_ASCEND_SOCS
+
+    code = (
+        "import os, torch, torch_npu; "
+        "from flashinfer.runtime.hardware import _normalize_soc_model; "
+        "device = int(os.environ.get('FLASHINFER_TEST_NPU_DEVICE', '0')); "
+        "print('FLASHINFER_TEST_SOC=' + _normalize_soc_model(torch.npu.get_device_name(device)))"
+    )
+    result = subprocess.run([sys.executable, "-B", "-c", code],
+                            capture_output=True, text=True, timeout=120)
+    if result.returncode:
+        raise RuntimeError("isolated SoC probe failed: " + result.stdout + result.stderr)
+    models = [line.split("=", 1)[1] for line in result.stdout.splitlines()
+              if line.startswith("FLASHINFER_TEST_SOC=")]
+    if len(models) != 1 or models[0] not in GENERAL_ASCEND_SOCS:
+        raise RuntimeError("isolated SoC probe returned no supported model: " + result.stdout)
+    return models[0]
+
+
+def _prepare_local_aot(root, target):
     from flashinfer.aclnn.build import build_adapter
     from flashinfer.aot.build import build_production_packages
-    from flashinfer.runtime import Backend, current_hardware, get_global_registry
+    from flashinfer.runtime import Backend, get_global_registry
 
     release = os.environ.get("FLASHINFER_OPERATOR_TEST_RELEASE")
     adapter = os.environ.get("FLASHINFER_OPERATOR_TEST_ADAPTER")
     if release is None:
         release = root / "release"
-        target = current_hardware().soc_model
         kernel_ids = tuple(d.kernel_id for d in get_global_registry().descriptors()
                            if d.backend == Backend.ASCENDC and d.target_soc == target)
         assert kernel_ids, "the local SoC has no registered production AOT implementation"
@@ -52,10 +74,10 @@ def _prepare_local_aot(root):
 
 
 @pytest.hookimpl(tryfirst=True)
-def pytest_runtestloop(session):
+def pytest_collection_modifyitems(session, items):
     if session.testsfailed or session.config.option.collectonly or not any(
         "aot_runtime" in item.fixturenames or item.get_closest_marker("operator_aot") is not None
-        for item in session.items
+        for item in items
     ):
         return
     from flashinfer.ascendc import load_contract
@@ -63,17 +85,15 @@ def pytest_runtestloop(session):
     from flashinfer.jit._wheel_vendors import vendor_temporary_directory
     from flashinfer.operators.implementation import implementations
     from flashinfer.operators.testing import vendor_directory, vendor_search_path
-    from flashinfer.runtime import current_hardware
-
-    # CANN snapshots vendor search paths on its first operator, including CANN
-    # operators from earlier tests in the same process. Prepare before test one.
+    # The root collection hooks probe the SoC and can initialize CANN. Run first
+    # and set vendor paths before device setup in the pytest process.
     temporary = vendor_temporary_directory("flashinfer-operator-tests-")
     session.config.add_cleanup(temporary.cleanup)
     root = Path(temporary.name)
-    release = _prepare_local_aot(root)
+    soc = _probe_soc_out_of_process()
+    release = _prepare_local_aot(root, soc)
     session.config._flashinfer_operator_release = release
     index = AotPackageIndex(roots=release["FLASHINFER_AOT_PATHS"].split(os.pathsep))
-    soc = current_hardware().soc_model
     vendors = []
     for impl in implementations(backend="ascendc"):
         if impl.native.target_soc != soc:
@@ -92,7 +112,12 @@ def pytest_runtestloop(session):
 @pytest.fixture(scope="session")
 def local_aot_release(device_runtime, request, tmp_path_factory):
     release = getattr(request.config, "_flashinfer_operator_release", None)
-    return release if release is not None else _prepare_local_aot(tmp_path_factory.mktemp("operator-accuracy-aot"))
+    if release is None:
+        from flashinfer.runtime import current_hardware
+
+        release = _prepare_local_aot(tmp_path_factory.mktemp("operator-accuracy-aot"),
+                                     current_hardware().soc_model)
+    return release
 
 
 @pytest.fixture

@@ -881,4 +881,5 @@ from .indexer_prologue import indexer_prologue_k
 from flashinfer.operators.catalog import install_exports as _install_operator_exports
 _install_operator_exports(globals(), domain='attention')
 
-__all__ = list(__all__) + ["indexer_prologue_k"]
+from flashinfer.operators.attention.mega_compressor.operator import mega_compressor
+__all__ = list(__all__) + ["indexer_prologue_k", "mega_compressor"]

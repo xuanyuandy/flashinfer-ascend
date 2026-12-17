@@ -37,6 +37,8 @@ struct IndexerPrologueKFullFusionTilingData {
     uint64_t kvCacheSlotStride;
     uint64_t kvScaleBlockStride;
     uint64_t kvScaleSlotStride;
+    uint64_t longKvBlockStride;
+    uint64_t longKvSlotStride;
     float eps;
     int32_t normIsFp32;
     // Host TILING_DATA_FIELD_DEF_STRUCT always aligns nested structs to 8.
@@ -108,7 +110,8 @@ public:
     using BiasType = MatmulType<TPosition::GM, CubeFormat::ND, float>;
 
     __aicore__ inline void Init(GM_ADDR latent, GM_ADDR w_k, GM_ADDR norm_weight_k, GM_ADDR rope_sin, GM_ADDR rope_cos,
-                                GM_ADDR cache_index, GM_ADDR kv_cache, GM_ADDR kv_scale_cache, GM_ADDR workspace,
+                                GM_ADDR cache_index, GM_ADDR kv_cache, GM_ADDR kv_scale_cache, GM_ADDR long_kv_cache,
+                                GM_ADDR workspace,
                                 const optiling::IndexerPrologueKFullFusionTilingData& tilingData)
     {
         totalRows = tilingData.totalRows;
@@ -120,6 +123,8 @@ public:
         keySlotStride = tilingData.kvCacheSlotStride;
         scaleBlockStride = tilingData.kvScaleBlockStride;
         scaleSlotStride = tilingData.kvScaleSlotStride;
+        longKvBlockStride = tilingData.longKvBlockStride;
+        longKvSlotStride = tilingData.longKvSlotStride;
         mmTiling = tilingData.mmTiling;
         latentArgs = latent;
         cacheIndexArgs = cache_index;
@@ -148,6 +153,12 @@ public:
                                  keySpan); // scalar-review: layout-view; strided cache view
         kvScaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(kv_scale_cache),
                                  scaleSpan); // scalar-review: layout-view; strided cache view
+        const uint64_t longKvSpan =
+            nb > 0 && ns > 0 ? static_cast<uint64_t>(nb - 1) * longKvBlockStride +
+                                   static_cast<uint64_t>(ns - 1) * longKvSlotStride + INPUT_DIM :
+                               0;
+        longKvCacheGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(long_kv_cache),
+                                      longKvSpan); // scalar-review: layout-view; strided cache view
 
         pipe.InitBuffer(inQueX, 1, BASE_M * HEAD_DIM * sizeof(bfloat16_t));
         pipe.InitBuffer(inQueGamma, 1, HEAD_DIM * sizeof(float));
@@ -166,6 +177,7 @@ public:
         pipe.InitBuffer(bufBf16, (HEAD_DIM + ROPE_DIM) * sizeof(bfloat16_t));
         pipe.InitBuffer(bufHalf, HEAD_DIM * sizeof(half));
         pipe.InitBuffer(bufWork, 512);
+        pipe.InitBuffer(inQueLatent, 1, INPUT_DIM * sizeof(bfloat16_t));
         BuildTables();
     }
 
@@ -486,10 +498,47 @@ private:
             DataCopyExtParams cpS{1, sizeof(half), 0, 0, 0};
             DataCopyPad(kvCacheGm[keyOffset], q8, cpQ);
             DataCopyPad(kvScaleGm[scaleOffset], s16, cpS);
+            LocalTensor<bfloat16_t> latentBf = inQueLatent.AllocTensor<bfloat16_t>();
+            DataCopyExtParams cpLatent{1, INPUT_DIM * sizeof(bfloat16_t), 0, 0, 0};
+            DataCopyPad(latentBf, latentGm[localRow * INPUT_DIM], cpLatent,
+                        DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+            inQueLatent.EnQue(latentBf);
+            latentBf = inQueLatent.DeQue<bfloat16_t>();
+            LocalTensor<float> latentF = f;
+            Cast(latentF, latentBf, RoundMode::CAST_NONE, INPUT_DIM);
+            PipeBarrier<PIPE_V>();
+            LocalTensor<float> latentTail = latentF[INPUT_DIM - ROPE_DIM];
+            Gather(e32, latentTail, evOff, 0, ROPE_HALF);
+            Gather(o32, latentTail, odOff, 0, ROPE_HALF);
+            PipeBarrier<PIPE_V>();
+            Mul(t1, e32, cosE, ROPE_HALF);
+            Mul(t2, o32, sinE, ROPE_HALF);
+            PipeBarrier<PIPE_V>();
+            Sub(oe32, t1, t2, ROPE_HALF);
+            Mul(t1, o32, cosO, ROPE_HALF);
+            Mul(t2, e32, sinO, ROPE_HALF);
+            PipeBarrier<PIPE_V>();
+            Add(oo32, t1, t2, ROPE_HALF);
+            PipeBarrier<PIPE_V>();
+            Gather(latentF[INPUT_DIM - ROPE_DIM], oe32, itOff, 0, ROPE_DIM);
+            PipeBarrier<PIPE_V>();
+            Cast(latentBf[INPUT_DIM - ROPE_DIM], latentF[INPUT_DIM - ROPE_DIM],
+                 RoundMode::CAST_RINT, ROPE_DIM);
+            PipeBarrier<PIPE_V>();
+            const uint64_t longKvOffset =
+                static_cast<uint64_t>(b) * longKvBlockStride + static_cast<uint64_t>(s) * longKvSlotStride;
+            DataCopyExtParams cpLong{1, INPUT_DIM * sizeof(bfloat16_t), 0, 0, 0};
+            // This is a VECIN buffer; no VECOUT queue handoff orders the Cast
+            // before MTE3 reads the rotated tail.
+            const event_t tailReady = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
+            SetFlag<HardEvent::V_MTE3>(tailReady);
+            WaitFlag<HardEvent::V_MTE3>(tailReady);
+            DataCopyPad(longKvCacheGm[longKvOffset], latentBf, cpLong);
             // Source slots remain allocated until both cache writes complete.
             const event_t copyOutDone = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_V));
             SetFlag<HardEvent::MTE3_V>(copyOutDone);
             WaitFlag<HardEvent::MTE3_V>(copyOutDone);
+            inQueLatent.FreeTensor(latentBf);
         }
         outQueQ.FreeTensor(q8);
         outQueS.FreeTensor(s16);
@@ -504,6 +553,7 @@ private:
     TQue<TPosition::VECIN, 1> inQueSin;
     TQue<TPosition::VECIN, 1> inQueCos;
     TQue<TPosition::VECIN, 1> inQueIdx;
+    TQue<TPosition::VECIN, 1> inQueLatent;
     TQue<TPosition::VECOUT, 1> outQueQ;
     TQue<TPosition::VECOUT, 1> outQueS;
     TBuf<TPosition::VECCALC> bufY;
@@ -528,6 +578,7 @@ private:
     GlobalTensor<int32_t> idxGm;
     GlobalTensor<int8_t> kvCacheGm;
     GlobalTensor<half> kvScaleGm;
+    GlobalTensor<bfloat16_t> longKvCacheGm;
     GlobalTensor<bfloat16_t> mmWorkspaceGm;
     GM_ADDR latentArgs = nullptr;
     GM_ADDR cacheIndexArgs = nullptr;
@@ -543,6 +594,8 @@ private:
     uint64_t keySlotStride = 0;
     uint64_t scaleBlockStride = 0;
     uint64_t scaleSlotStride = 0;
+    uint64_t longKvBlockStride = 0;
+    uint64_t longKvSlotStride = 0;
     float eps = 0.0f;
 };
 } // namespace
@@ -550,8 +603,9 @@ private:
 extern "C" __global__ __aicore__ void fi_indexer_prologue_k(GM_ADDR latent, GM_ADDR w_k, GM_ADDR norm_weight_k,
                                                                      GM_ADDR rope_sin, GM_ADDR rope_cos,
                                                                      GM_ADDR cache_index, GM_ADDR kv_cache,
-                                                                     GM_ADDR kv_scale_cache, GM_ADDR kv_cache_out,
-                                                                     GM_ADDR kv_scale_cache_out, GM_ADDR workspace,
+                                                                     GM_ADDR kv_scale_cache, GM_ADDR long_kv_cache,
+                                                                     GM_ADDR kv_cache_out, GM_ADDR kv_scale_cache_out,
+                                                                     GM_ADDR long_kv_cache_out, GM_ADDR workspace,
                                                                      GM_ADDR tiling)
 {
     (void)kv_cache;
@@ -559,7 +613,8 @@ extern "C" __global__ __aicore__ void fi_indexer_prologue_k(GM_ADDR latent, GM_A
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
     GET_TILING_DATA_WITH_STRUCT(optiling::IndexerPrologueKFullFusionTilingData, tilingData, tiling);
     KernelIndexerPrologueKFullFusion op;
-    op.Init(latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index, kv_cache_out, kv_scale_cache_out, workspace,
+        op.Init(latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index, kv_cache_out, kv_scale_cache_out,
+                long_kv_cache_out, workspace,
             tilingData);
     op.Process();
 }

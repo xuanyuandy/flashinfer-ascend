@@ -10,7 +10,7 @@
 
 /*!
  * \file indexer_prologue_k_def.cpp
- * \brief Rich mutation-only K prologue: inputs 0..7, aliased cache outputs 8..9.
+ * \brief Rich mutation-only K prologue: index-K and latent long-KV cache updates.
  *
  * The two cache outputs are declared separately because the ACLNN Tensor ABI
  * requires unique parameter names. The rich runner passes the exact same cache
@@ -64,10 +64,19 @@ public:
             .DataTypeList({ge::DT_FLOAT16})
             .FormatList({ge::FORMAT_ND})
             .IgnoreContiguous();
-        this->Output("kv_cache_out").ParamType(REQUIRED).DataTypeList({ge::DT_INT8}).FormatList({ge::FORMAT_ND});
-        this->Output("kv_scale_cache_out")
+        this->Input("long_kv_cache")
+            .ParamType(REQUIRED)
+            .DataTypeList({ge::DT_BF16})
+            .FormatList({ge::FORMAT_ND})
+            .IgnoreContiguous();
+        this->Output("kv_cache").ParamType(REQUIRED).DataTypeList({ge::DT_INT8}).FormatList({ge::FORMAT_ND});
+        this->Output("kv_scale_cache")
             .ParamType(REQUIRED)
             .DataTypeList({ge::DT_FLOAT16})
+            .FormatList({ge::FORMAT_ND});
+        this->Output("long_kv_cache")
+            .ParamType(REQUIRED)
+            .DataTypeList({ge::DT_BF16})
             .FormatList({ge::FORMAT_ND});
         this->Attr("norm_eps").AttrType(REQUIRED).Float(1.0e-6F);
 

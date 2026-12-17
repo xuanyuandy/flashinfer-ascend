@@ -28,6 +28,8 @@ TILING_DATA_FIELD_DEF(uint64_t, kvCacheBlockStride);
 TILING_DATA_FIELD_DEF(uint64_t, kvCacheSlotStride);
 TILING_DATA_FIELD_DEF(uint64_t, kvScaleBlockStride);
 TILING_DATA_FIELD_DEF(uint64_t, kvScaleSlotStride);
+TILING_DATA_FIELD_DEF(uint64_t, longKvBlockStride);
+TILING_DATA_FIELD_DEF(uint64_t, longKvSlotStride);
 TILING_DATA_FIELD_DEF(float, eps);
 TILING_DATA_FIELD_DEF(int32_t, normIsFp32);
 TILING_DATA_FIELD_DEF_STRUCT(TCubeTiling, mmTiling);

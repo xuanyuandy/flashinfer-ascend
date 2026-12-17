@@ -23,9 +23,12 @@ def test_t0_is_a_noop_without_aot(npu_runtime, monkeypatch):
     cache_index = torch.zeros(0, 2, dtype=torch.int32).npu()
     key = torch.zeros(2, 2, 1, 128, dtype=torch.int8).npu()
     scale = torch.zeros(2, 2, 1, 1, dtype=torch.float16).npu()
-    before = key.cpu().clone(), scale.cpu().clone()
-    assert flashinfer.indexer_prologue_k(latent, w_k, norm, sin, cos, cache_index, key, scale) is None
-    assert torch.equal(key.cpu(), before[0]) and torch.equal(scale.cpu(), before[1])
+    long = torch.zeros(2, 2, 1, 512, dtype=torch.bfloat16).npu()
+    before = key.cpu().clone(), scale.cpu().clone(), long.cpu().clone()
+    assert flashinfer.indexer_prologue_k(
+        latent, w_k, norm, sin, cos, cache_index, key, scale, long) is None
+    assert (torch.equal(key.cpu(), before[0]) and torch.equal(scale.cpu(), before[1])
+            and torch.equal(long.cpu(), before[2]))
 
 
 @pytest.mark.parametrize("cache_index", [(-2, 1), (-1, 0), (0, -1), (99, 0)])
@@ -37,7 +40,8 @@ def test_invalid_slots_fail_before_dispatch(npu_runtime, cache_index):
         flashinfer.indexer_prologue_k(
             cpu["latent"].npu(), cpu["w_k"].npu(), cpu["norm_weight_k"].npu(),
             cpu["rope_sin"].npu(), cpu["rope_cos"].npu(), cpu["cache_index"].npu(),
-            cpu["kv_cache"].npu(), cpu["kv_scale_cache"].npu())
+            cpu["kv_cache"].npu(), cpu["kv_scale_cache"].npu(),
+            cpu["long_kv_cache"].npu())
 
 
 def test_direct_torch_t0_returns_none_without_aot(npu_runtime, monkeypatch):
@@ -54,8 +58,9 @@ def test_direct_torch_t0_returns_none_without_aot(npu_runtime, monkeypatch):
     cache_index = torch.zeros(0, 2, dtype=torch.int32).npu()
     key = torch.zeros(2, 2, 1, 128, dtype=torch.int8).npu()
     scale = torch.zeros(2, 2, 1, 1, dtype=torch.float16).npu()
+    long = torch.zeros(2, 2, 1, 512, dtype=torch.bfloat16).npu()
     assert torch.ops.flashinfer.indexer_prologue_k(
-        latent, w_k, norm, sin, cos, cache_index, key, scale, 1e-6) is None
+        latent, w_k, norm, sin, cos, cache_index, key, scale, long, 1e-6) is None
 
 
 @pytest.mark.parametrize("cache_index", [(-2, 1), (-1, 0), (0, -1), (99, 0)])
@@ -69,7 +74,8 @@ def test_direct_torch_rejects_invalid_slots(npu_runtime, cache_index):
             cpu["latent"].npu(), cpu["w_k"].npu(), cpu["norm_weight_k"].npu(),
             cpu["rope_sin"].npu(), cpu["rope_cos"].npu(),
             torch.tensor([cache_index], dtype=torch.int32).npu(),
-            cpu["kv_cache"].npu(), cpu["kv_scale_cache"].npu(), 1e-6)
+            cpu["kv_cache"].npu(), cpu["kv_scale_cache"].npu(),
+            cpu["long_kv_cache"].npu(), 1e-6)
 
 
 def test_direct_torch_graph_capture_replay(npu_runtime):
@@ -79,15 +85,15 @@ def test_direct_torch_graph_capture_replay(npu_runtime):
     cpu, _ = cases.make_inputs(torch, tokens=4)
     args = [cpu[name].npu() for name in (
         "latent", "w_k", "norm_weight_k", "rope_sin", "rope_cos", "cache_index",
-        "kv_cache", "kv_scale_cache")]
+        "kv_cache", "kv_scale_cache", "long_kv_cache")]
     torch.ops.flashinfer.indexer_prologue_k(*args, 1e-6)
     torch.npu.synchronize(0)
-    eager = tuple(args[index].cpu().clone() for index in (6, 7))
+    eager = tuple(args[index].cpu().clone() for index in (6, 7, 8))
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph, auto_dispatch_capture=False):
         torch.ops.flashinfer.indexer_prologue_k(*args, 1e-6)
     torch.npu.synchronize(0)
     graph.replay()
     torch.npu.synchronize(0)
-    for actual, reference in zip((args[6].cpu(), args[7].cpu()), eager):
+    for actual, reference in zip((args[6].cpu(), args[7].cpu(), args[8].cpu()), eager):
         assert torch.equal(actual, reference)

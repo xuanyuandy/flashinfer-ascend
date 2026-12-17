@@ -18,7 +18,17 @@ MAX_WORKSPACE_BYTES = 128 * 1024 * 1024
 def _cache(name, role, dtype, shape, alias_of=None):
     # Caller-owned caches use independent block/slot strides in the public
     # contract; the upstream binding validates the declared ND strided span.
+    # The model path uses logical 3-D [P,B,D] caches while PR #8 exposed the
+    # equivalent singleton-head 4-D [P,B,1,D] view.  Keep both layouts in the
+    # recipe; the native ABI receives the caller's actual strided view.
+    rank4 = tuple(shape)
+    if len(rank4) == 4 and rank4[2] == 1:
+        rank3 = (rank4[0], rank4[1], rank4[3])
+        alternatives = (rank3,)
+    else:
+        alternatives = ()
     return TensorParameter(name=name, role=role, dtype=dtype, shape=shape,
+                           shape_alternatives=alternatives,
                            allow_strided=True, alias_of=alias_of)
 
 
@@ -82,9 +92,12 @@ IMPLEMENTATIONS = _mark_capture_safe(AscendCImplementation.for_targets(
             TensorParameter(name="cache_index", role="input", dtype="int32", shape=("T", 2)),
             _cache("kv_cache", "input", "int8", ("P", "B", 1, 128)),
             _cache("kv_scale_cache", "input", "float16", ("P", "B", 1, 1)),
+            _cache("long_kv_cache", "input", "bfloat16", ("P", "B", 1, 512)),
             _cache("kv_cache_out", "output", "int8", ("P", "B", 1, 128), "kv_cache"),
             _cache("kv_scale_cache_out", "output", "float16", ("P", "B", 1, 1),
                    "kv_scale_cache"),
+            _cache("long_kv_cache_out", "output", "bfloat16", ("P", "B", 1, 512),
+                   "long_kv_cache"),
         ),
         dimensions=(
             ShapeConstraint("T", 1, 1048576),
@@ -92,12 +105,11 @@ IMPLEMENTATIONS = _mark_capture_safe(AscendCImplementation.for_targets(
             ShapeConstraint("B", 1, 1048576),
         ),
         dtype_signatures=(
-            # Base signature first: OpDef order latent, w_k, norm_weight_k, rope_sin,
-            # rope_cos, cache_index, kv_cache, kv_scale_cache, kv_cache_out, kv_scale_cache_out.
+            # Base signature first, in OpDef order.
             ("bfloat16", "bfloat16", "bfloat16", "float32", "float32", "int32",
-             "int8", "float16", "int8", "float16"),
+             "int8", "float16", "bfloat16", "int8", "float16", "bfloat16"),
             ("bfloat16", "bfloat16", "float32", "float32", "float32", "int32",
-             "int8", "float16", "int8", "float16"),
+             "int8", "float16", "bfloat16", "int8", "float16", "bfloat16"),
         ),
         attributes=(
             AttributeParameter("norm_eps", "float64", 1.0e-6, 1.401298464324817e-45,

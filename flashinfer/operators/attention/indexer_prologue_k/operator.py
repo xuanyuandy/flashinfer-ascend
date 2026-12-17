@@ -7,13 +7,13 @@ OP = "attention.indexer_prologue_k"
 K_TORCH_SCHEMA = (
     "(Tensor latent, Tensor w_k, Tensor norm_weight_k, Tensor rope_sin, Tensor rope_cos, "
     "Tensor cache_index, Tensor(a!) kv_cache, Tensor(b!) kv_scale_cache, "
-    "float norm_eps=1e-06) -> ()"
+    "Tensor(c!) long_kv_cache, float norm_eps=1e-06) -> ()"
 )
-K_MUTATES_ARGS = ("kv_cache", "kv_scale_cache")
+K_MUTATES_ARGS = ("kv_cache", "kv_scale_cache", "long_kv_cache")
 
 
 def _dispatch(latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index,
-              kv_cache, kv_scale_cache, norm_eps=1e-6):
+              kv_cache, kv_scale_cache, long_kv_cache, norm_eps=1e-6):
     """Dispatch the exact native 10-Tensor ABI with exact cache aliases."""
     import torch
     from flashinfer.runtime import InferenceSpec, build_signature, current_hardware, dispatch
@@ -25,15 +25,17 @@ def _dispatch(latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index,
 
     tokens = validate_indexer_prologue_k_call(
         latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index,
-        kv_cache, kv_scale_cache, norm_eps)
+        kv_cache, kv_scale_cache, long_kv_cache, norm_eps)
     if tokens is None:
         return None
     cos_view = _ensure_nd(rope_cos.view(tokens, 64), "rope_cos")
     sin_view = _ensure_nd(rope_sin.view(tokens, 64), "rope_sin")
     kv_cache = _ensure_nd(kv_cache, "kv_cache")
     kv_scale_cache = _ensure_nd(kv_scale_cache, "kv_scale_cache")
+    long_kv_cache = _ensure_nd(long_kv_cache, "long_kv_cache")
     tensors = (latent, w_k, norm_weight_k, sin_view, cos_view, cache_index,
-               kv_cache, kv_scale_cache, kv_cache, kv_scale_cache)
+               kv_cache, kv_scale_cache, long_kv_cache,
+               kv_cache, kv_scale_cache, long_kv_cache)
     signature = build_signature(
         OP, tensors,
         specializations={
@@ -51,12 +53,12 @@ def _dispatch(latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index,
 
 
 def _meta(latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index,
-          kv_cache, kv_scale_cache, norm_eps=1e-6):
+          kv_cache, kv_scale_cache, long_kv_cache, norm_eps=1e-6):
     from flashinfer.attention.indexer_prologue import validate_indexer_prologue_k_static
 
     validate_indexer_prologue_k_static(
         latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index, kv_cache,
-        kv_scale_cache, norm_eps, check_device=False)
+        kv_scale_cache, long_kv_cache, norm_eps, check_device=False)
     return None
 
 
@@ -77,7 +79,7 @@ def torch_declarations():
 OPERATOR = OperatorDefinition(
     name="indexer_prologue_k", domain="attention", op=OP,
     public_entry="flashinfer.attention.indexer_prologue:indexer_prologue_k",
-    description="Mutation-only K prologue: BF16 projection, RMSNorm, tail RoPE and "
-                "per-row INT8/FP16 publication into caller-owned strided caches.",
+    description="Mutation-only K/V prologue: BF16 projection, RMSNorm, tail RoPE, "
+                "per-row INT8/FP16 index publication and BF16 latent RoPE scatter.",
     torch_declarations=torch_declarations,
 )

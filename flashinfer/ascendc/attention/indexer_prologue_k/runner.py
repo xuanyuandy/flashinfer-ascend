@@ -10,7 +10,7 @@ def admission(recipe, signature):
 
     names = recipe.tensor_parameter_names
     if len(signature.shapes) != len(names) or len(signature.dtypes) != len(names):
-        return ("rich K implementation requires its complete 10-Tensor signature",)
+        return ("rich K implementation requires its complete 12-Tensor signature",)
     try:
         recipe.validate_tensor_metadata(
             shapes=dict(zip(names, signature.shapes)),
@@ -39,10 +39,12 @@ class IndexerPrologueKRunner:
     native: object
 
     def __call__(self, latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index,
-                 kv_cache, kv_scale_cache, kv_cache_out, kv_scale_cache_out, *, norm_eps):
+                 kv_cache, kv_scale_cache, long_kv_cache, kv_cache_out,
+                 kv_scale_cache_out, long_kv_cache_out, *, norm_eps):
         return self.native(
             latent, w_k, norm_weight_k, rope_sin, rope_cos, cache_index,
-            kv_cache, kv_scale_cache, kv_cache_out, kv_scale_cache_out,
+            kv_cache, kv_scale_cache, long_kv_cache,
+            kv_cache_out, kv_scale_cache_out, long_kv_cache_out,
             norm_eps=norm_eps,
         )
 
