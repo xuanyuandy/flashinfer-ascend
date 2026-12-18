@@ -38,3 +38,5 @@ The host-side ACLNN conversion and submission code in
 `NPUStorageImpl.h` comes from vllm-ascend's `csrc/aclnn_torch_adapter/` at
 `4d90fc90844b5bc40b13cf403036ae8633aa8114`. These files retain their Huawei
 copyright notices. Their BSD terms are included in `LICENSES/BSD-3-Clause-Huawei.txt`.
+
+The Kimi QSFA Python kernels under `flashinfer/catlass_dsl/attention/kimi_quant_sparse_flash_attention/kernels/` originate from [QuantSparseFlashAttention](https://github.com/aaaakai/QuantSparseFlashAttention). They retain the upstream CANN Open Software License Agreement Version 2.0. Local adaptations include Kimi head sizes, explicit TND metadata, packed KV, ranked gather and native host submission. Package imports are relative.
