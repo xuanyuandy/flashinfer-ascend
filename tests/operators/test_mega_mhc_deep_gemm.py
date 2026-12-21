@@ -26,6 +26,15 @@ def _number(text):
     return int(text.strip().rstrip("uU"), 0)
 
 
+def _expected_lanes(cores, tokens):
+    if cores == 28:
+        if tokens <= 96:
+            return 2
+        if 129 <= tokens <= 224:
+            return 7
+    return 9 if cores == 36 else 4
+
+
 def test_variant_table_and_tiling_key_agree():
     """The compiled variants fit in the tiling key, and the token counts of every Cube core count
     and hidden size map onto the variants of that core count and hidden size."""
@@ -42,7 +51,7 @@ def test_variant_table_and_tiling_key_agree():
     entries = re.findall(r"\{([^{}]*)\}", table)
     assert core_counts == [28, 32, 36]
     assert hidden_sizes == list(range(2048, 7168 + 1, 512))
-    assert len(entries) == 935
+    assert len(entries) == 937
     assert len(offsets) == len(core_counts) * len(hidden_sizes) + 1
     # The tiling key is a ten-bit range, which the table has to fit in
     assert "ASCENDC_TPL_10_BW" in key and "ASCENDC_TPL_UI_RANGE, 1, 0, 1023" in key
@@ -65,12 +74,12 @@ def test_variant_table_and_tiling_key_agree():
         assert token_counts == list(range(1, 8192 + 1)), group
     assert used == set(range(len(entries)))
 
-    # The Cube cores of one K split follow the rule of the kernel source: two below 97 tokens on
-    # 28 cores, otherwise four; nine on 36 cores
+    # Check every token, including both sides of each 28-core transition.
     for run in runs:
         cores, hidden, first, last, variant = (_number(item) for item in run.split(","))
         lanes = _number(entries[variant].split(",")[2])
-        assert lanes == (9 if cores == 36 else (2 if cores == 28 and first <= 96 else 4)), run
+        for tokens in range(first, last + 1):
+            assert lanes == _expected_lanes(cores, tokens), (run, tokens)
 
     # The x loads allocate in the L2 cache up to 384 tokens, for every Cube core count and hidden
     # size: the rule of the plan
@@ -176,31 +185,42 @@ def same_bytes(one, other):
 
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
-@pytest.mark.parametrize("tokens, hidden", ((33, 5120), (96, 7168), (700, 2560), (1536, 6656), (2048, 5120)))
+@pytest.mark.parametrize("tokens, hidden", (
+    (33, 5120), (96, 7168), (128, 5120), (129, 5120), (192, 5120),
+    (224, 5120), (225, 5120), (700, 2560), (1536, 6656), (2048, 5120),
+))
 def test_kernel_compiled_at_run_time_matches_the_operator_package(
     npu_runtime, aot_runtime, monkeypatch, tokens, hidden
 ):
     """The default path compiles the kernel for the shape; its outputs are those of the package.
 
-    The shapes cover the two-lane grouping of small batches and the eight-lane grouping of the hidden
-    sizes that are not multiples of 1024. The test is skipped on a machine without the tool chain.
+    On 28 cores, cover the seven-lane window and both adjacent four-lane shapes.
+    The test is skipped on a machine without the tool chain.
     """
     from flashinfer.ascendc.mhc.mega_mhc_deep_gemm import shape_jit
 
     torch, torch_npu = npu_runtime
-    args, options, _ = cases.sample(torch, torch_npu, t=tokens, h=hidden)
+    args, options, expected = cases.sample(torch, torch_npu, t=tokens, h=hidden)
     try:
-        shape_jit._extension()
+        extension = shape_jit._extension()
     except shape_jit.ShapeJitUnavailable as error:
         pytest.skip(str(error))
+    plan = extension.describe(args[0], tokens, hidden)
+    assert plan["lanes_per_split"] == _expected_lanes(plan["cube_cores"], tokens)
+    if plan["cube_cores"] == 28 and 129 <= tokens <= 224:
+        assert (plan["splits"], plan["block_m"], plan["stages"]) == (4, 32, 1)
     # The Torch entries of the framework are registered on demand
     from flashinfer.aclnn._ops import ensure_registered
 
     ensure_registered()
     # The fixture has switched the run-time compiler off: this is the operator package
     package = flashinfer.mega_mhc_deep_gemm(*args, **options)
+    for index, (atol, rtol) in enumerate(cases.TOLERANCES):
+        torch.testing.assert_close(package[index].cpu().double(), expected[index].double(), atol=atol, rtol=rtol)
     monkeypatch.delenv("FLASHINFER_NPU_JIT_DISABLE")
-    compiled = flashinfer.mega_mhc_deep_gemm(*args, **options)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="mega_mhc_deep_gemm uses the operator package")
+        compiled = flashinfer.mega_mhc_deep_gemm(*args, **options)
     torch.npu.synchronize()
     via_torch = torch.ops.flashinfer.mega_mhc_deep_gemm(*args, **options)
     for name, one, other in zip(OUTPUT_NAMES, package, via_torch, strict=True):

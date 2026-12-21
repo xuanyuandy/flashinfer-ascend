@@ -21,13 +21,14 @@ constexpr bool is_supported_core_count(uint32_t num_ai_cores) {
     return false;
 }
 
-// The geometry for a token count. 28 cores (Ascend 950PR) keep four lanes per split, which splits the
-// 40 H tiles into seven groups; with at most 96 tokens two lanes are used instead, so that 14 instead
-// of 7 AICs share the residual update and the projection. 32 cores keep the eight splits of the
-// original design, and 36 cores split the H tiles into four groups of nine.
+// On 28 cores, two lanes per split share small batches across 14 K splits. For 129..224 tokens,
+// seven lanes cover up to seven 32-row blocks in one wave. Other batches use four lanes.
 constexpr CoreGeometry get_geometry(uint32_t num_ai_cores, uint32_t shape_m) {
     if (num_ai_cores == 28) {
-        return shape_m <= 96 ? CoreGeometry{28, 2} : CoreGeometry{28, 4};
+        if (shape_m <= 96) {
+            return CoreGeometry{28, 2};
+        }
+        return shape_m > 128 and shape_m <= 224 ? CoreGeometry{28, 7} : CoreGeometry{28, 4};
     }
     return num_ai_cores == 36 ? CoreGeometry{36, 9} : CoreGeometry{num_ai_cores, 4};
 }

@@ -24,9 +24,8 @@ constexpr uint32_t kNumPrenormL0CBytes = 32 * 1024;
 
 // One mixed block owns an AIC and two AIVs. A K split is a group of AICs that share one slice of the
 // hidden dimension, and its size decides how many tokens a chunk holds. The kernel is built for one
-// geometry at a time: 28 cores keep four lanes per split (Ascend 950PR, the 40 H tiles are split
-// 6/6/6/6/6/5/5) or use two lanes for small batches (14 splits), 32 cores keep the eight splits of
-// the original design, and 36 cores use four groups of nine.
+// geometry at a time. On 28 cores, two, four or seven lanes give 14, seven or four K splits.
+// The 32- and 36-core devices use eight and four K splits respectively.
 struct CoreGeometry {
     uint32_t num_ai_cores;
     uint32_t lanes_per_split;
@@ -36,7 +35,7 @@ struct CoreGeometry {
             return false;
         }
         if (num_ai_cores == 28) {
-            return lanes_per_split == 4 or lanes_per_split == 2;
+            return lanes_per_split == 2 or lanes_per_split == 4 or lanes_per_split == 7;
         }
         if (num_ai_cores == 32) {
             return lanes_per_split == 4;
